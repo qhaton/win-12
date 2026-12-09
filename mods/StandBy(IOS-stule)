@@ -1,0 +1,1947 @@
+// ==WindhawkMod==
+// @id              ios-standby
+// @name            iOS StandBy
+// @description     A polished, adaptive iPhone-inspired StandBy screen for Windows.
+// @version         0.2.0
+// @author          Qhaton
+// @github          https://github.com/qhaton
+// @include         explorer.exe
+// @compilerOptions -lgdiplus -lgdi32 -luser32
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# iOS StandBy
+
+A clean, monochrome iPhone-inspired StandBy screen with adaptive typography, rolling digits, an analog face, and a compact calendar.
+
+## What it does
+
+- Activates after the configured amount of keyboard/mouse inactivity.
+- Shows four monochrome views: a large digital clock, a refined analog clock, a minimal date face, and a month calendar.
+- Automatically fits text to each monitor's real pixel size and aspect ratio. Long localized time/date strings are measured and reduced only as much as needed to prevent clipping. Changed time digits roll vertically into their cells; the animation runs only briefly at minute changes.
+- Can rotate between the views automatically, stay on one selected view, or cycle manually with Ctrl+Alt+F8.
+- Uses a pure black background and a grayscale palette.
+- Uses **Inter** when installed, otherwise Segoe UI Variable, then Segoe UI.
+- Creates a borderless overlay per monitor, including multi-monitor setups.
+- Keeps the overlay non-activating. Keyboard/mouse input dismisses it.
+
+## Battery and performance
+
+The view is static between minute changes; a short vertical digit-roll can run only when the displayed minute changes, and can be disabled in settings. The clock renderer keeps character cells aligned to the measured full-string width so the time does not jump while digits roll. There are no continuous animations, blur, gradients, particles, or video. Fade/scale animation runs only at entry and exit, then its timer is stopped. Idle detection checks once per second.
+
+Optionally, on supported Windows 11 versions, the mod can temporarily select the user's **Best power efficiency** power mode while StandBy is visible, then restore the previous AC/DC mode on wake. This is a Windows power-mode preference, not the separate Windows Energy Saver toggle. If Windows doesn't expose the required API, the mod leaves the power settings unchanged. The feature is system-wide while active and can affect responsiveness.
+
+The pure black background can reduce pixel power on OLED displays. On LCD displays, black pixels do not meaningfully reduce the panel backlight power. The mod does not prevent Windows from turning off the display and does not keep the computer awake.
+
+## Controls
+
+Press **Ctrl+Alt+F8** while StandBy is visible to move to the next face. This works even when automatic rotation is disabled.
+
+## Dismissal
+
+Any keyboard or mouse activity dismisses the overlay. Mouse activity is handled by the overlay; keyboard activity is detected by the one-second idle check. The overlay does not take keyboard focus. A click used to wake StandBy is consumed, like a normal screen-saver wake gesture.
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- IdleSeconds: 120
+  $name: Включать после бездействия (секунд)
+  $description: Через сколько секунд без клавиатуры и мыши показывать экран StandBy (от 5 до 3600 секунд).
+- ViewMode: cycle
+  $name: Режим отображения
+  $description: Автоматическая смена экранов или один постоянный вариант.
+  $options:
+  - cycle: Автоматически менять экраны
+  - digital: Только цифровые часы
+  - analog: Только аналоговые часы
+  - date: Только крупная дата
+  - calendar: Календарь на месяц
+- RotateSeconds: 22
+  $name: Интервал смены экранов (секунд)
+  $description: Используется, когда выбран автоматический режим.
+- AnimationMilliseconds: 420
+  $name: Длительность анимации (мс)
+  $description: Плавность появления и закрытия экрана StandBy (от 120 до 800 мс).
+- HotkeyEnabled: true
+  $name: Горячая клавиша переключения экранов
+  $description: Ctrl+Alt+F8 переключает циферблаты, пока StandBy открыт.
+- EnableDigitRoll: true
+  $name: Анимация смены цифр
+  $description: Новая цифра въезжает сверху, старая уходит вниз. Можно отключить.
+- DigitRollMilliseconds: 360
+  $name: Длительность прокрутки цифр (мс)
+  $description: Длительность эффекта смены цифр часов (от 180 до 700 мс).
+- HideMouseCursor: true
+  $name: Скрывать курсор мыши
+  $description: Возвращать курсор при любом движении мыши или нажатии клавиши.
+- PowerEfficiencyDuringStandby: true
+  $name: Временно включать максимальную энергоэффективность
+  $description: На поддерживаемых версиях Windows 11 переключает системный режим питания на «Максимальная энергоэффективность» на время заставки и восстанавливает прежний режим при выходе. Это влияет на всю систему и может немного снизить производительность.
+*/
+// ==/WindhawkModSettings==
+
+#include <windows.h>
+#include <gdiplus.h>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <string>
+#include <vector>
+
+// Libraries are linked via @compilerOptions in the Windhawk metadata.
+
+using namespace Gdiplus;
+
+namespace {
+
+constexpr wchar_t kWindowClassName[] = L"Windhawk_iOSStandBy_Overlay_1_0";
+constexpr UINT kTimerIntervalMs = 1000;
+constexpr UINT kMessageSettingsChanged = WM_APP + 41;
+constexpr UINT kMessageDisplayChanged = WM_APP + 42;
+
+enum ViewMode : LONG {
+    kViewDigital = 0,
+    kViewAnalog = 1,
+    kViewDate = 2,
+    kViewCalendar = 3,
+    kViewCycle = 4,
+};
+
+static HMODULE g_module = nullptr;
+static HANDLE g_uiThread = nullptr;
+static DWORD g_uiThreadId = 0;
+static UINT_PTR g_timerId = 0;
+static HWND g_animationTimerWindow = nullptr;
+constexpr UINT_PTR kAnimationTimerId = 0x5342;
+constexpr UINT_PTR kDigitRollTimerId = 0x5343;
+constexpr int kStandbyHotkeyId = 0x5B42;
+static HANDLE g_readyEvent = nullptr;
+static volatile LONG g_uiInitResult = 0;
+
+static volatile LONG g_idleSeconds = 120;
+static volatile LONG g_configuredView = kViewCycle;
+static volatile LONG g_rotateSeconds = 22;
+static volatile LONG g_animationMilliseconds = 420;
+static volatile LONG g_digitRollMilliseconds = 360;
+static volatile LONG g_enableDigitRoll = TRUE;
+static volatile LONG g_hotkeyEnabled = TRUE;
+static volatile LONG g_hideMouseCursor = TRUE;
+static volatile LONG g_powerEfficiencyDuringStandby = TRUE;
+
+// Windows 11 power-mode APIs are loaded dynamically so the mod still runs on
+// Windows versions where these entry points do not exist.
+using PowerGetConfiguredModeFn = DWORD(WINAPI*)(GUID*);
+using PowerSetConfiguredModeFn = DWORD(WINAPI*)(const GUID*);
+static HMODULE g_powrProfModule = nullptr;
+static PowerGetConfiguredModeFn g_getAcPowerMode = nullptr;
+static PowerGetConfiguredModeFn g_getDcPowerMode = nullptr;
+static PowerSetConfiguredModeFn g_setAcPowerMode = nullptr;
+static PowerSetConfiguredModeFn g_setDcPowerMode = nullptr;
+static const GUID kBestPowerEfficiencyMode = {
+    0x961cc777, 0x2547, 0x4f9d,
+    {0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a}};
+static GUID g_previousAcPowerMode{};
+static GUID g_previousDcPowerMode{};
+static bool g_previousAcPowerModeValid = false;
+static bool g_previousDcPowerModeValid = false;
+static bool g_changedAcPowerMode = false;
+static bool g_changedDcPowerMode = false;
+static bool g_powerModeAttempted = false;
+static bool g_hotkeyRegistered = false;
+
+// The following state is owned by the UI thread only.
+static std::vector<HWND> g_overlayWindows;
+static std::vector<RECT> g_overlayTargetRectangles;
+static std::unique_ptr<FontFamily> g_fontFamily;
+static ULONG_PTR g_gdiplusToken = 0;
+static bool g_overlayVisible = false;
+static bool g_overlayClosing = false;
+static bool g_transitionActive = false;
+static float g_transitionProgress = 1.0f;
+static float g_transitionStartProgress = 1.0f;
+static float g_transitionTargetProgress = 1.0f;
+static ULONGLONG g_transitionStartTick = 0;
+static bool g_cursorHiddenByUs = false;
+static int g_cursorHideCallCount = 0;
+static DWORD g_inputTimeWhenShown = 0;
+static int g_currentView = kViewDigital;
+static LONG g_lastConfiguredView = -1;
+static ULONGLONG g_lastRotationTick = 0;
+static ULONGLONG g_lastPaintedMinute = static_cast<ULONGLONG>(-1);
+static HWND g_digitRollTimerWindow = nullptr;
+static bool g_digitRollActive = false;
+static ULONGLONG g_digitRollStartTick = 0;
+static std::wstring g_currentTimeText;
+static std::wstring g_previousTimeText;
+
+struct FontSearchContext {
+    const wchar_t* faceName;
+    bool found;
+};
+
+int CALLBACK EnumFontProc(
+    const LOGFONTW* logFont,
+    const TEXTMETRICW*,
+    DWORD,
+    LPARAM parameter) {
+    auto* context = reinterpret_cast<FontSearchContext*>(parameter);
+    if (_wcsicmp(logFont->lfFaceName, context->faceName) == 0) {
+        context->found = true;
+        return 0;
+    }
+    return 1;
+}
+
+bool IsFontInstalled(const wchar_t* faceName) {
+    HDC hdc = GetDC(nullptr);
+    if (!hdc) {
+        return false;
+    }
+
+    LOGFONTW logFont{};
+    logFont.lfCharSet = DEFAULT_CHARSET;
+    wcsncpy_s(logFont.lfFaceName, faceName, _TRUNCATE);
+
+    FontSearchContext context{faceName, false};
+    EnumFontFamiliesExW(
+        hdc,
+        &logFont,
+        EnumFontProc,
+        reinterpret_cast<LPARAM>(&context),
+        0);
+
+    ReleaseDC(nullptr, hdc);
+    return context.found;
+}
+
+void SelectTypeface() {
+    const wchar_t* faceName = L"Segoe UI";
+    if (IsFontInstalled(L"Inter")) {
+        faceName = L"Inter";
+    } else if (IsFontInstalled(L"Segoe UI Variable")) {
+        faceName = L"Segoe UI Variable";
+    }
+
+    g_fontFamily.reset(new FontFamily(faceName));
+    if (!g_fontFamily || g_fontFamily->GetLastStatus() != Ok) {
+        g_fontFamily.reset(new FontFamily(L"Segoe UI"));
+    }
+}
+
+LONG ReadLongSetting(PCWSTR name, LONG fallback) {
+    // Windhawk returns zero for a missing integer setting. Defaults are also
+    // declared in the YAML block, but this keeps the mod safe on old configs.
+    int value = Wh_GetIntSetting(name);
+    return value == 0 ? fallback : static_cast<LONG>(value);
+}
+
+void LoadSettings() {
+    LONG idle = ReadLongSetting(L"IdleSeconds", 120);
+    LONG rotate = ReadLongSetting(L"RotateSeconds", 22);
+    LONG animationMilliseconds = ReadLongSetting(L"AnimationMilliseconds", 420);
+    LONG digitRollMilliseconds = ReadLongSetting(L"DigitRollMilliseconds", 360);
+    LONG enableDigitRoll = Wh_GetIntSetting(L"EnableDigitRoll");
+    LONG hotkeyEnabled = Wh_GetIntSetting(L"HotkeyEnabled");
+    // A boolean setting may legitimately be zero, so do not apply the
+    // integer fallback helper here.
+    LONG hideCursor = Wh_GetIntSetting(L"HideMouseCursor");
+    LONG powerEfficiency = Wh_GetIntSetting(L"PowerEfficiencyDuringStandby");
+
+    idle = (std::max)(5L, (std::min)(idle, 3600L));
+    rotate = (std::max)(5L, (std::min)(rotate, 300L));
+    animationMilliseconds = (std::max)(120L, (std::min)(animationMilliseconds, 800L));
+    digitRollMilliseconds = (std::max)(180L, (std::min)(digitRollMilliseconds, 700L));
+
+    LONG view = kViewCycle;
+    PCWSTR viewString = Wh_GetStringSetting(L"ViewMode");
+    if (viewString && viewString[0]) {
+        if (_wcsicmp(viewString, L"digital") == 0) {
+            view = kViewDigital;
+        } else if (_wcsicmp(viewString, L"analog") == 0) {
+            view = kViewAnalog;
+        } else if (_wcsicmp(viewString, L"date") == 0) {
+            view = kViewDate;
+        } else if (_wcsicmp(viewString, L"calendar") == 0) {
+            view = kViewCalendar;
+        } else {
+            view = kViewCycle;
+        }
+    }
+    if (viewString) {
+        Wh_FreeStringSetting(viewString);
+    }
+
+    InterlockedExchange(&g_idleSeconds, idle);
+    InterlockedExchange(&g_rotateSeconds, rotate);
+    InterlockedExchange(&g_animationMilliseconds, animationMilliseconds);
+    InterlockedExchange(&g_digitRollMilliseconds, digitRollMilliseconds);
+    InterlockedExchange(&g_enableDigitRoll, enableDigitRoll ? TRUE : FALSE);
+    InterlockedExchange(&g_hotkeyEnabled, hotkeyEnabled ? TRUE : FALSE);
+    InterlockedExchange(&g_hideMouseCursor, hideCursor ? TRUE : FALSE);
+    InterlockedExchange(&g_powerEfficiencyDuringStandby, powerEfficiency ? TRUE : FALSE);
+    InterlockedExchange(&g_configuredView, view);
+}
+
+std::wstring GetDateText(const wchar_t* format) {
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+
+    wchar_t buffer[128]{};
+    if (!GetDateFormatEx(
+            LOCALE_NAME_USER_DEFAULT,
+            0,
+            &time,
+            format,
+            buffer,
+            static_cast<int>(_countof(buffer)),
+            nullptr)) {
+        return L"";
+    }
+
+    // Keep locale-native casing; all-caps labels feel less like the restrained
+    // iOS StandBy typography and waste horizontal room in some languages.
+    return buffer;
+}
+
+std::wstring GetTimeText() {
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+
+    wchar_t buffer[128]{};
+    if (!GetTimeFormatEx(
+            LOCALE_NAME_USER_DEFAULT,
+            TIME_NOSECONDS,
+            &time,
+            nullptr,
+            buffer,
+            static_cast<int>(_countof(buffer)))) {
+        return L"";
+    }
+    return buffer;
+}
+
+ULONGLONG GetMinuteKey(const SYSTEMTIME& time) {
+    ULONGLONG key = static_cast<ULONGLONG>(time.wYear);
+    key = key * 13 + time.wMonth;
+    key = key * 32 + time.wDay;
+    key = key * 24 + time.wHour;
+    key = key * 60 + time.wMinute;
+    return key;
+}
+
+float ClampFloat(float value, float minimum, float maximum) {
+    return (std::max)(minimum, (std::min)(value, maximum));
+}
+
+float MeasureTextWidth(
+    Graphics& graphics,
+    const std::wstring& text,
+    float fontSize,
+    INT fontStyle,
+    float layoutWidth,
+    float layoutHeight,
+    float* measuredHeight = nullptr) {
+    if (!g_fontFamily || text.empty()) {
+        if (measuredHeight) {
+            *measuredHeight = 0.0f;
+        }
+        return 0.0f;
+    }
+
+    Font font(g_fontFamily.get(), fontSize, fontStyle, UnitPixel);
+    if (font.GetLastStatus() != Ok) {
+        return layoutWidth + 1.0f;
+    }
+
+    // Use typographic metrics instead of GDI+'s display-oriented defaults.
+    // This removes the extra side padding that can make short labels appear
+    // loosely spaced when centered on a large display.
+    StringFormat format;
+    format.SetFormatFlags(
+        StringFormatFlagsNoWrap |
+        StringFormatFlagsNoClip |
+        StringFormatFlagsNoFitBlackBox |
+        StringFormatFlagsLineLimit);
+    format.SetTrimming(StringTrimmingNone);
+
+    RectF bounds;
+    const RectF layout(0.0f, 0.0f, layoutWidth, layoutHeight);
+    graphics.MeasureString(
+        text.c_str(),
+        static_cast<INT>(text.size()),
+        &font,
+        layout,
+        &format,
+        &bounds);
+
+    if (measuredHeight) {
+        *measuredHeight = bounds.Height;
+    }
+    return bounds.Width;
+}
+
+float FitFontSize(
+    Graphics& graphics,
+    const std::wstring& text,
+    float maximumFontSize,
+    float minimumFontSize,
+    float layoutWidth,
+    float layoutHeight,
+    INT fontStyle) {
+    float low = (std::min)(minimumFontSize, maximumFontSize);
+    float high = (std::max)(minimumFontSize, maximumFontSize);
+
+    // Binary-search the largest size that fits the actual localized string.
+    // This adapts independently on each monitor and avoids fixed 270px caps.
+    for (int i = 0; i < 18; ++i) {
+        const float candidate = (low + high) * 0.5f;
+        float measuredHeight = 0.0f;
+        const float measuredWidth = MeasureTextWidth(
+            graphics,
+            text,
+            candidate,
+            fontStyle,
+            layoutWidth,
+            layoutHeight,
+            &measuredHeight);
+
+        if (measuredWidth <= layoutWidth * 0.985f &&
+            measuredHeight <= layoutHeight * 0.94f) {
+            low = candidate;
+        } else {
+            high = candidate;
+        }
+    }
+
+    return low;
+}
+
+void DrawCenteredText(
+    Graphics& graphics,
+    const std::wstring& text,
+    float x,
+    float y,
+    float width,
+    float height,
+    float preferredFontSize,
+    INT fontStyle,
+    const Color& color,
+    float horizontalScale = 1.0f) {
+    if (!g_fontFamily || text.empty()) {
+        return;
+    }
+
+    const float minimumFontSize = (std::max)(11.0f, preferredFontSize * 0.34f);
+    const float fontSize = FitFontSize(
+        graphics,
+        text,
+        preferredFontSize,
+        minimumFontSize,
+        width,
+        height,
+        fontStyle);
+
+    Font font(g_fontFamily.get(), fontSize, fontStyle, UnitPixel);
+    if (font.GetLastStatus() != Ok) {
+        return;
+    }
+
+    // Typographic flags avoid the loose side bearings of the default
+    // GDI+ display format. Keep centered alignment while tightening the
+    // visual width slightly for the StandBy clock and date line.
+    StringFormat format;
+    format.SetAlignment(StringAlignmentCenter);
+    format.SetLineAlignment(StringAlignmentCenter);
+    format.SetFormatFlags(
+        StringFormatFlagsNoWrap |
+        StringFormatFlagsNoClip |
+        StringFormatFlagsNoFitBlackBox |
+        StringFormatFlagsLineLimit);
+    format.SetTrimming(StringTrimmingNone);
+
+    SolidBrush brush(color);
+    RectF layout(x, y, width, height);
+    const GraphicsState savedState = graphics.Save();
+    if (horizontalScale > 0.0f && horizontalScale < 0.999f) {
+        const float centerX = x + width * 0.5f;
+        // GDI+ composes appended transforms from left to right: move the
+        // layout center to the origin, scale, then move it back.
+        graphics.TranslateTransform(-centerX, 0.0f, MatrixOrderAppend);
+        graphics.ScaleTransform(horizontalScale, 1.0f, MatrixOrderAppend);
+        graphics.TranslateTransform(centerX, 0.0f, MatrixOrderAppend);
+    }
+    graphics.DrawString(
+        text.c_str(),
+        static_cast<INT>(text.size()),
+        &font,
+        layout,
+        &format,
+        &brush);
+    graphics.Restore(savedState);
+}
+
+void DrawBackground(Graphics& graphics, float width, float height) {
+    // Pure OLED-style black. No gradient, tint, texture, or animated effect.
+    SolidBrush background(Color(255, 0, 0, 0));
+    graphics.FillRectangle(&background, RectF(0.0f, 0.0f, width, height));
+}
+
+float ClockGlyphWeight(wchar_t character) {
+    // Approximate advance widths for a compact clock face. The total is
+    // normalized to GDI+'s measured full-string width, so localized separators
+    // and AM/PM suffixes still remain centered and fit the available display.
+    if (character >= L'0' && character <= L'9') {
+        return character == L'1' ? 0.53f : 0.62f;
+    }
+    if (character == L'M' || character == L'W' ||
+        character == L'Ж' || character == L'Ш' || character == L'Щ') {
+        return 0.82f;
+    }
+    if (character == L':') return 0.30f;
+    if (character == L'.' || character == L',') return 0.27f;
+    if (character == L' ') return 0.30f;
+    if (character == L'\u202f' || character == L'\u00a0') return 0.30f;
+    return 0.58f;
+}
+
+void DrawGlyphInSlot(
+    Graphics& graphics,
+    wchar_t character,
+    const RectF& slot,
+    float verticalOffset,
+    float fontSize,
+    INT fontStyle,
+    const Color& color,
+    BYTE alpha) {
+    if (alpha == 0 || slot.Width <= 0.0f) {
+        return;
+    }
+
+    Font font(g_fontFamily.get(), fontSize, fontStyle, UnitPixel);
+    if (font.GetLastStatus() != Ok) {
+        return;
+    }
+
+    StringFormat format;
+    format.SetAlignment(StringAlignmentCenter);
+    format.SetLineAlignment(StringAlignmentCenter);
+    format.SetFormatFlags(
+        StringFormatFlagsNoWrap |
+        StringFormatFlagsNoClip |
+        StringFormatFlagsNoFitBlackBox |
+        StringFormatFlagsLineLimit);
+    format.SetTrimming(StringTrimmingNone);
+
+    SolidBrush brush(Color(alpha, color.GetR(), color.GetG(), color.GetB()));
+    const GraphicsState savedState = graphics.Save();
+    graphics.SetClip(slot, CombineModeIntersect);
+
+    // Give GDI+ a generous centered layout rectangle, then clip to the fixed
+    // character cell. This prevents per-character MeasureString padding from
+    // clipping the glyph itself or shifting it horizontally.
+    const float drawWidth = (std::max)(slot.Width * 3.0f, fontSize * 1.8f);
+    const float drawX = slot.X + (slot.Width - drawWidth) * 0.5f;
+    const RectF drawRect(
+        drawX,
+        slot.Y + verticalOffset,
+        drawWidth,
+        slot.Height);
+    graphics.DrawString(&character, 1, &font, drawRect, &format, &brush);
+    graphics.Restore(savedState);
+}
+
+void DrawRollingTime(
+    Graphics& graphics,
+    const std::wstring& currentText,
+    float x,
+    float y,
+    float width,
+    float height,
+    float preferredFontSize,
+    INT fontStyle,
+    const Color& color) {
+    if (!g_digitRollActive || g_previousTimeText.size() != currentText.size() ||
+        currentText.empty()) {
+        DrawCenteredText(
+            graphics, currentText, x, y, width, height,
+            preferredFontSize, fontStyle, color, 0.94f);
+        return;
+    }
+
+    bool hasChangingDigit = false;
+    for (size_t i = 0; i < currentText.size(); ++i) {
+        const wchar_t oldCharacter = g_previousTimeText[i];
+        const wchar_t newCharacter = currentText[i];
+        if (oldCharacter >= L'0' && oldCharacter <= L'9' &&
+            newCharacter >= L'0' && newCharacter <= L'9' &&
+            oldCharacter != newCharacter) {
+            hasChangingDigit = true;
+            break;
+        }
+    }
+
+    if (!hasChangingDigit) {
+        DrawCenteredText(
+            graphics, currentText, x, y, width, height,
+            preferredFontSize, fontStyle, color, 0.94f);
+        return;
+    }
+
+    const float minimumFontSize = (std::max)(11.0f, preferredFontSize * 0.34f);
+    const float fontSize = FitFontSize(
+        graphics, currentText, preferredFontSize, minimumFontSize,
+        width, height, fontStyle);
+
+    const float naturalWidth = MeasureTextWidth(
+        graphics, currentText, fontSize, fontStyle, width, height);
+    std::vector<float> weights(currentText.size(), 0.0f);
+    float totalWeight = 0.0f;
+    for (size_t i = 0; i < currentText.size(); ++i) {
+        weights[i] = ClockGlyphWeight(currentText[i]);
+        totalWeight += weights[i];
+    }
+    if (totalWeight <= 0.0f || naturalWidth <= 0.0f) {
+        DrawCenteredText(
+            graphics, currentText, x, y, width, height,
+            preferredFontSize, fontStyle, color, 0.94f);
+        return;
+    }
+
+    // Allocate cells in proportion to each glyph's visual advance, but force
+    // their total to the actual measured width of the complete time string.
+    // This keeps the clock's width and centering identical before/during/after
+    // the rolling animation, including on localized 12-hour formats.
+    std::vector<float> advances(currentText.size(), 0.0f);
+    float totalCellWidth = 0.0f;
+    for (size_t i = 0; i < currentText.size(); ++i) {
+        advances[i] = naturalWidth * (weights[i] / totalWeight);
+        totalCellWidth += advances[i];
+    }
+
+    const LONG duration = InterlockedCompareExchange(
+        &g_digitRollMilliseconds, 0, 0);
+    const float rawProgress = ClampFloat(
+        static_cast<float>(GetTickCount64() - g_digitRollStartTick) /
+            static_cast<float>((std::max)(duration, 1L)),
+        0.0f,
+        1.0f);
+    // Smooth easing: no abrupt start or end, with the old glyph yielding
+    // downward as the replacement arrives from above.
+    const float progress = rawProgress * rawProgress * (3.0f - 2.0f * rawProgress);
+    const float originX = x + (width - totalCellWidth) * 0.5f;
+
+    const GraphicsState savedState = graphics.Save();
+    const float centerX = x + width * 0.5f;
+    graphics.TranslateTransform(-centerX, 0.0f, MatrixOrderAppend);
+    graphics.ScaleTransform(0.94f, 1.0f, MatrixOrderAppend);
+    graphics.TranslateTransform(centerX, 0.0f, MatrixOrderAppend);
+
+    float cursorX = originX;
+    for (size_t i = 0; i < currentText.size(); ++i) {
+        const wchar_t oldCharacter = g_previousTimeText[i];
+        const wchar_t newCharacter = currentText[i];
+        const RectF slot(cursorX, y, advances[i], height);
+        const bool changedDigit =
+            oldCharacter >= L'0' && oldCharacter <= L'9' &&
+            newCharacter >= L'0' && newCharacter <= L'9' &&
+            oldCharacter != newCharacter;
+
+        if (changedDigit) {
+            const BYTE oldAlpha = static_cast<BYTE>(std::lround(255.0f * (1.0f - progress)));
+            const BYTE newAlpha = static_cast<BYTE>(std::lround(255.0f * progress));
+            DrawGlyphInSlot(
+                graphics, oldCharacter, slot, height * progress,
+                fontSize, fontStyle, color, oldAlpha);
+            DrawGlyphInSlot(
+                graphics, newCharacter, slot, height * (progress - 1.0f),
+                fontSize, fontStyle, color, newAlpha);
+        } else {
+            DrawGlyphInSlot(
+                graphics, newCharacter, slot, 0.0f,
+                fontSize, fontStyle, color, 255);
+        }
+        cursorX += advances[i];
+    }
+    graphics.Restore(savedState);
+}
+
+void DrawDigitalView(Graphics& graphics, float width, float height) {
+    DrawBackground(graphics, width, height);
+
+    const Color primary(255, 248, 248, 248);
+    const Color secondary(255, 145, 145, 145);
+
+    const std::wstring timeText = g_currentTimeText.empty()
+        ? GetTimeText()
+        : g_currentTimeText;
+    const std::wstring dateText = GetDateText(L"dddd, d MMMM");
+
+    // Large, centered time. The preferred size scales with both dimensions;
+    // FitFontSize then measures the actual text (including AM/PM and locale)
+    // to keep it large without clipping on portrait or ultrawide displays.
+    const float timeMax = (std::min)(height * 0.43f, width * 0.30f);
+    DrawRollingTime(
+        graphics,
+        timeText,
+        width * 0.045f,
+        height * 0.285f,
+        width * 0.91f,
+        height * 0.445f,
+        timeMax,
+        FontStyleRegular,
+        primary);
+
+    // Keep the date line as a quiet secondary caption beneath the clock.
+    // It scales with the display, but intentionally remains much smaller
+    // than the time on both compact and large monitors.
+    const float dateMax = (std::min)(height * 0.032f, width * 0.032f);
+    DrawCenteredText(
+        graphics,
+        dateText,
+        width * 0.06f,
+        height * 0.665f,
+        width * 0.88f,
+        height * 0.085f,
+        dateMax,
+        FontStyleRegular,
+        secondary,
+        0.93f);  // Tighter date lettering, without reducing its font size.
+}
+
+void DrawAnalogView(Graphics& graphics, float width, float height, float scale) {
+    DrawBackground(graphics, width, height);
+
+    const Color primary(255, 246, 246, 246);
+    const Color secondary(205, 190, 190, 190);
+    const float centerX = width * 0.5f;
+    const float centerY = height * 0.5f;
+    const float radius = (std::min)(width, height) * 0.295f;
+
+    Pen outerRing(Color(55, 210, 210, 210), 1.0f * scale);
+    graphics.DrawEllipse(
+        &outerRing,
+        centerX - radius,
+        centerY - radius,
+        radius * 2.0f,
+        radius * 2.0f);
+
+    // The four cardinal numerals create a more recognizable, balanced dial;
+    // the remaining hours use restrained minute-style markers.
+    for (int i = 0; i < 12; ++i) {
+        if (i % 3 == 0) {
+            continue;
+        }
+        const double angle = (i * 30.0 - 90.0) * 3.14159265358979323846 / 180.0;
+        const float innerRadius = radius * 0.86f;
+        const float outerRadius = radius * 0.92f;
+        const float x1 = centerX + static_cast<float>(cos(angle)) * innerRadius;
+        const float y1 = centerY + static_cast<float>(sin(angle)) * innerRadius;
+        const float x2 = centerX + static_cast<float>(cos(angle)) * outerRadius;
+        const float y2 = centerY + static_cast<float>(sin(angle)) * outerRadius;
+        Pen tick(secondary, 1.15f * scale);
+        tick.SetStartCap(LineCapRound);
+        tick.SetEndCap(LineCapRound);
+        graphics.DrawLine(&tick, x1, y1, x2, y2);
+    }
+
+    const float numeralSize = radius * 0.16f;
+    const wchar_t* numerals[] = {L"12", L"3", L"6", L"9"};
+    const float numeralCentersX[] = {centerX, centerX + radius * 0.75f, centerX, centerX - radius * 0.75f};
+    const float numeralCentersY[] = {centerY - radius * 0.75f, centerY, centerY + radius * 0.75f, centerY};
+    for (int i = 0; i < 4; ++i) {
+        DrawCenteredText(
+            graphics,
+            numerals[i],
+            numeralCentersX[i] - numeralSize * 1.05f,
+            numeralCentersY[i] - numeralSize * 0.72f,
+            numeralSize * 2.1f,
+            numeralSize * 1.45f,
+            numeralSize,
+            FontStyleRegular,
+            primary);
+    }
+
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    const double minuteAngle = (now.wMinute / 60.0) * 2.0 * 3.14159265358979323846 -
+                               3.14159265358979323846 / 2.0;
+    const double hourValue = (now.wHour % 12) + now.wMinute / 60.0;
+    const double hourAngle = (hourValue / 12.0) * 2.0 * 3.14159265358979323846 -
+                             3.14159265358979323846 / 2.0;
+
+    Pen hourHand(primary, 4.0f * scale);
+    hourHand.SetStartCap(LineCapRound);
+    hourHand.SetEndCap(LineCapRound);
+    graphics.DrawLine(
+        &hourHand,
+        centerX,
+        centerY,
+        centerX + static_cast<float>(cos(hourAngle)) * radius * 0.43f,
+        centerY + static_cast<float>(sin(hourAngle)) * radius * 0.43f);
+
+    Pen minuteHand(primary, 2.1f * scale);
+    minuteHand.SetStartCap(LineCapRound);
+    minuteHand.SetEndCap(LineCapRound);
+    graphics.DrawLine(
+        &minuteHand,
+        centerX,
+        centerY,
+        centerX + static_cast<float>(cos(minuteAngle)) * radius * 0.65f,
+        centerY + static_cast<float>(sin(minuteAngle)) * radius * 0.65f);
+
+    SolidBrush centerDot(primary);
+    graphics.FillEllipse(
+        &centerDot,
+        centerX - 3.3f * scale,
+        centerY - 3.3f * scale,
+        6.6f * scale,
+        6.6f * scale);
+}
+
+void DrawDateView(Graphics& graphics, float width, float height) {
+    DrawBackground(graphics, width, height);
+
+    const Color primary(255, 248, 248, 248);
+    const Color secondary(255, 145, 145, 145);
+
+    const std::wstring weekdayText = GetDateText(L"dddd");
+    const std::wstring dayText = GetDateText(L"dd");
+    const std::wstring monthText = GetDateText(L"MMMM");
+
+    DrawCenteredText(
+        graphics,
+        weekdayText,
+        width * 0.07f,
+        height * 0.245f,
+        width * 0.86f,
+        height * 0.085f,
+        (std::min)(height * 0.052f, width * 0.052f),
+        FontStyleRegular,
+        secondary);
+
+    DrawCenteredText(
+        graphics,
+        dayText,
+        width * 0.035f,
+        height * 0.335f,
+        width * 0.93f,
+        height * 0.36f,
+        (std::min)(height * 0.49f, width * 0.47f),
+        FontStyleRegular,
+        primary);
+
+    DrawCenteredText(
+        graphics,
+        monthText,
+        width * 0.07f,
+        height * 0.70f,
+        width * 0.86f,
+        height * 0.09f,
+        (std::min)(height * 0.065f, width * 0.065f),
+        FontStyleRegular,
+        secondary);
+}
+
+bool IsLeapYear(int year) {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+std::wstring GetWeekdayShortName(int sundayBasedDay) {
+    // 7 January 2024 was a Sunday; this gives a stable sample date for each
+    // weekday while allowing Windows to localize the abbreviated names.
+    SYSTEMTIME sample{};
+    sample.wYear = 2024;
+    sample.wMonth = 1;
+    sample.wDay = static_cast<WORD>(7 + sundayBasedDay);
+    wchar_t buffer[32]{};
+    if (!GetDateFormatEx(
+            LOCALE_NAME_USER_DEFAULT, 0, &sample, L"ddd",
+            buffer, static_cast<int>(_countof(buffer)), nullptr)) {
+        return L"";
+    }
+    return buffer;
+}
+
+void DrawCalendarView(Graphics& graphics, float width, float height) {
+    DrawBackground(graphics, width, height);
+
+    const Color primary(255, 246, 246, 246);
+    const Color secondary(255, 135, 135, 135);
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+
+    const std::wstring monthTitle = GetDateText(L"MMMM yyyy");
+    DrawCenteredText(
+        graphics,
+        monthTitle,
+        width * 0.10f,
+        height * 0.16f,
+        width * 0.80f,
+        height * 0.09f,
+        (std::min)(height * 0.060f, width * 0.060f),
+        FontStyleRegular,
+        primary);
+
+    SYSTEMTIME firstDay = now;
+    firstDay.wDay = 1;
+    FILETIME firstDayFileTime{};
+    SYSTEMTIME firstDayWithWeekday{};
+    if (!SystemTimeToFileTime(&firstDay, &firstDayFileTime) ||
+        !FileTimeToSystemTime(&firstDayFileTime, &firstDayWithWeekday)) {
+        firstDayWithWeekday.wDayOfWeek = 0;
+    }
+
+    wchar_t firstDayBuffer[8]{};
+    int localeFirstDay = 0; // LOCALE_IFIRSTDAYOFWEEK: Monday=0 ... Sunday=6.
+    if (GetLocaleInfoEx(
+            LOCALE_NAME_USER_DEFAULT,
+            LOCALE_IFIRSTDAYOFWEEK,
+            firstDayBuffer,
+            static_cast<int>(_countof(firstDayBuffer)))) {
+        if (firstDayBuffer[0] >= L'0' && firstDayBuffer[0] <= L'6') {
+            localeFirstDay = firstDayBuffer[0] - L'0';
+        }
+    }
+    const int firstDaySundayBased = (localeFirstDay + 1) % 7;
+    const int leadingCells =
+        (static_cast<int>(firstDayWithWeekday.wDayOfWeek) - firstDaySundayBased + 7) % 7;
+
+    const float gridWidth = width * 0.70f;
+    const float gridLeft = (width - gridWidth) * 0.5f;
+    const float headerY = height * 0.315f;
+    const float headerHeight = height * 0.055f;
+    const float gridTop = height * 0.385f;
+    const float rowHeight = height * 0.064f;
+    const float cellWidth = gridWidth / 7.0f;
+    const float headerFontSize = (std::min)(cellWidth * 0.29f, headerHeight * 0.56f);
+    const float dayFontSize = (std::min)(cellWidth * 0.31f, rowHeight * 0.48f);
+
+    for (int column = 0; column < 7; ++column) {
+        const int weekday = (firstDaySundayBased + column) % 7;
+        const std::wstring label = GetWeekdayShortName(weekday);
+        DrawCenteredText(
+            graphics,
+            label,
+            gridLeft + column * cellWidth,
+            headerY,
+            cellWidth,
+            headerHeight,
+            headerFontSize,
+            FontStyleRegular,
+            secondary);
+    }
+
+    static const int daysInMonth[] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const int dayCount = now.wMonth == 2 && IsLeapYear(now.wYear)
+        ? 29
+        : daysInMonth[(std::max)(1, (std::min)(12, static_cast<int>(now.wMonth))) - 1];
+
+    for (int day = 1; day <= dayCount; ++day) {
+        const int index = leadingCells + day - 1;
+        const int column = index % 7;
+        const int row = index / 7;
+        const float cellX = gridLeft + column * cellWidth;
+        const float cellY = gridTop + row * rowHeight;
+        const float centerX = cellX + cellWidth * 0.5f;
+        const float centerY = cellY + rowHeight * 0.5f;
+
+        const RectF dayCell(cellX, cellY, cellWidth, rowHeight);
+        if (day == now.wDay) {
+            const float diameter = (std::min)(cellWidth, rowHeight) * 0.72f;
+            SolidBrush highlight(primary);
+            graphics.FillEllipse(
+                &highlight,
+                centerX - diameter * 0.5f,
+                centerY - diameter * 0.5f,
+                diameter,
+                diameter);
+        }
+
+        const std::wstring dayText = std::to_wstring(day);
+        DrawCenteredText(
+            graphics,
+            dayText,
+            dayCell.X,
+            dayCell.Y,
+            dayCell.Width,
+            dayCell.Height,
+            dayFontSize,
+            FontStyleRegular,
+            day == now.wDay ? Color(255, 0, 0, 0) : primary);
+    }
+}
+
+void PaintOverlay(HWND window) {
+    PAINTSTRUCT paint{};
+    HDC hdc = BeginPaint(window, &paint);
+    if (!hdc) {
+        EndPaint(window, &paint);
+        return;
+    }
+
+    RECT client{};
+    GetClientRect(window, &client);
+    const float width = static_cast<float>(client.right - client.left);
+    const float height = static_cast<float>(client.bottom - client.top);
+    const float scale = ClampFloat((std::min)(width, height) / 900.0f, 0.72f, 2.4f);
+
+    Graphics graphics(hdc);
+    graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+    graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+    graphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+
+    switch (g_currentView) {
+        case kViewAnalog:
+            DrawAnalogView(graphics, width, height, scale);
+            break;
+        case kViewDate:
+            DrawDateView(graphics, width, height);
+            break;
+        case kViewCalendar:
+            DrawCalendarView(graphics, width, height);
+            break;
+        default:
+            DrawDigitalView(graphics, width, height);
+            break;
+    }
+
+    EndPaint(window, &paint);
+}
+
+void HandleAnimationTick();
+void HandleDigitRollTick();
+void BeginOverlayClose();
+void UpdateHotkeyRegistration();
+
+bool HasNewInputSinceShown() {
+    LASTINPUTINFO lastInput{};
+    lastInput.cbSize = sizeof(lastInput);
+    return GetLastInputInfo(&lastInput) &&
+           lastInput.dwTime != g_inputTimeWhenShown;
+}
+
+LRESULT CALLBACK OverlayWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT:
+            PaintOverlay(window);
+            return 0;
+
+        case WM_TIMER:
+            if (wParam == kAnimationTimerId) {
+                HandleAnimationTick();
+                return 0;
+            }
+            if (wParam == kDigitRollTimerId) {
+                HandleDigitRollTick();
+                return 0;
+            }
+            return DefWindowProcW(window, message, wParam, lParam);
+
+        case WM_SETCURSOR:
+            // This window owns mouse hit-testing while StandBy is visible, so
+            // SetCursor(NULL) runs on the actual mouse-input thread.
+            if (g_overlayVisible && g_cursorHiddenByUs) {
+                SetCursor(nullptr);
+                return TRUE;
+            }
+            return DefWindowProcW(window, message, wParam, lParam);
+
+        case WM_MOUSEMOVE:
+            // Showing the overlay beneath a stationary pointer can produce an
+            // initial WM_MOUSEMOVE. Dismiss only if the global input timestamp
+            // actually changed after the screen was shown.
+            if (g_overlayVisible && HasNewInputSinceShown()) {
+                BeginOverlayClose();
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_XBUTTONDOWN:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+            if (g_overlayVisible) {
+                BeginOverlayClose();
+            }
+            return 0;
+
+        case WM_DISPLAYCHANGE:
+            if (g_uiThreadId) {
+                PostThreadMessageW(g_uiThreadId, kMessageDisplayChanged, 0, 0);
+            }
+            return 0;
+
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        default:
+            return DefWindowProcW(window, message, wParam, lParam);
+    }
+}
+
+BOOL CALLBACK MonitorEnumProc(HMONITOR monitor, HDC, LPRECT, LPARAM parameter) {
+    auto* rectangles = reinterpret_cast<std::vector<RECT>*>(parameter);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) {
+        rectangles->push_back(info.rcMonitor);
+    }
+    return TRUE;
+}
+
+bool IsCursorVisibleNow() {
+    CURSORINFO cursorInfo{};
+    cursorInfo.cbSize = sizeof(cursorInfo);
+    return GetCursorInfo(&cursorInfo) &&
+           (cursorInfo.flags & CURSOR_SHOWING) != 0;
+}
+
+void HideCursorForOverlay() {
+    if (!InterlockedCompareExchange(&g_hideMouseCursor, 0, 0)) {
+        return;
+    }
+
+    if (g_cursorHiddenByUs && !IsCursorVisibleNow()) {
+        return;
+    }
+
+    // If Windows or another app re-shows the cursor, add enough balancing
+    // ShowCursor(FALSE) calls to make it hidden again. Keep every call counted
+    // so the display counter is restored exactly when StandBy closes.
+    int calls = 0;
+    int count = 0;
+    do {
+        count = ShowCursor(FALSE);
+        ++calls;
+    } while (count >= 0 && calls < 64);
+
+    g_cursorHideCallCount += calls;
+    g_cursorHiddenByUs = true;
+
+    if (IsCursorVisibleNow()) {
+        Wh_Log(L"iOS StandBy: cursor is still visible after ShowCursor(FALSE)");
+    }
+}
+
+void EnsureCursorHidden() {
+    if (!InterlockedCompareExchange(&g_hideMouseCursor, 0, 0)) {
+        return;
+    }
+    if (!g_cursorHiddenByUs || IsCursorVisibleNow()) {
+        HideCursorForOverlay();
+    }
+}
+
+void RestoreCursorAfterOverlay() {
+    if (!g_cursorHiddenByUs) {
+        return;
+    }
+
+    for (int i = 0; i < g_cursorHideCallCount; ++i) {
+        ShowCursor(TRUE);
+    }
+
+    g_cursorHideCallCount = 0;
+    g_cursorHiddenByUs = false;
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+}
+
+bool GuidEquals(const GUID& left, const GUID& right) {
+    return IsEqualGUID(left, right) != FALSE;
+}
+
+bool LoadPowerModeApi() {
+    if (!g_powrProfModule) {
+        g_powrProfModule = LoadLibraryW(L"powrprof.dll");
+    }
+    if (!g_powrProfModule) {
+        Wh_Log(L"iOS StandBy: powrprof.dll unavailable (%lu)", GetLastError());
+        return false;
+    }
+
+    g_getAcPowerMode = reinterpret_cast<PowerGetConfiguredModeFn>(
+        GetProcAddress(g_powrProfModule, "PowerGetUserConfiguredACPowerMode"));
+    g_getDcPowerMode = reinterpret_cast<PowerGetConfiguredModeFn>(
+        GetProcAddress(g_powrProfModule, "PowerGetUserConfiguredDCPowerMode"));
+    g_setAcPowerMode = reinterpret_cast<PowerSetConfiguredModeFn>(
+        GetProcAddress(g_powrProfModule, "PowerSetUserConfiguredACPowerMode"));
+    g_setDcPowerMode = reinterpret_cast<PowerSetConfiguredModeFn>(
+        GetProcAddress(g_powrProfModule, "PowerSetUserConfiguredDCPowerMode"));
+
+    return g_getAcPowerMode && g_getDcPowerMode &&
+           g_setAcPowerMode && g_setDcPowerMode;
+}
+
+void EnterPowerEfficiencyMode() {
+    if (!InterlockedCompareExchange(&g_powerEfficiencyDuringStandby, 0, 0) ||
+        g_powerModeAttempted || g_changedAcPowerMode || g_changedDcPowerMode) {
+        return;
+    }
+    g_powerModeAttempted = true;
+
+    if (!LoadPowerModeApi()) {
+        Wh_Log(L"iOS StandBy: Windows power-mode API is unavailable; leaving power settings unchanged");
+        return;
+    }
+
+    g_previousAcPowerModeValid =
+        g_getAcPowerMode(&g_previousAcPowerMode) == ERROR_SUCCESS;
+    g_previousDcPowerModeValid =
+        g_getDcPowerMode(&g_previousDcPowerMode) == ERROR_SUCCESS;
+
+    if (g_previousAcPowerModeValid &&
+        !GuidEquals(g_previousAcPowerMode, kBestPowerEfficiencyMode)) {
+        if (g_setAcPowerMode(&kBestPowerEfficiencyMode) == ERROR_SUCCESS) {
+            g_changedAcPowerMode = true;
+        } else {
+            Wh_Log(L"iOS StandBy: could not set AC efficiency mode");
+        }
+    }
+
+    if (g_previousDcPowerModeValid &&
+        !GuidEquals(g_previousDcPowerMode, kBestPowerEfficiencyMode)) {
+        if (g_setDcPowerMode(&kBestPowerEfficiencyMode) == ERROR_SUCCESS) {
+            g_changedDcPowerMode = true;
+        } else {
+            Wh_Log(L"iOS StandBy: could not set DC efficiency mode");
+        }
+    }
+
+    Wh_Log(L"iOS StandBy: temporary power efficiency mode requested (AC changed=%d, DC changed=%d)",
+           g_changedAcPowerMode ? 1 : 0,
+           g_changedDcPowerMode ? 1 : 0);
+}
+
+void RestorePowerMode() {
+    // Restore only if the active setting is still the mode that this mod set.
+    // If the user selected another mode while StandBy was open, respect it.
+    if (g_changedAcPowerMode && g_previousAcPowerModeValid && g_getAcPowerMode && g_setAcPowerMode) {
+        GUID current{};
+        if (g_getAcPowerMode(&current) == ERROR_SUCCESS &&
+            GuidEquals(current, kBestPowerEfficiencyMode)) {
+            const DWORD result = g_setAcPowerMode(&g_previousAcPowerMode);
+            Wh_Log(L"iOS StandBy: restored AC power mode (result=%lu)", result);
+        }
+    }
+
+    if (g_changedDcPowerMode && g_previousDcPowerModeValid && g_getDcPowerMode && g_setDcPowerMode) {
+        GUID current{};
+        if (g_getDcPowerMode(&current) == ERROR_SUCCESS &&
+            GuidEquals(current, kBestPowerEfficiencyMode)) {
+            const DWORD result = g_setDcPowerMode(&g_previousDcPowerMode);
+            Wh_Log(L"iOS StandBy: restored DC power mode (result=%lu)", result);
+        }
+    }
+
+    g_previousAcPowerModeValid = false;
+    g_previousDcPowerModeValid = false;
+    g_changedAcPowerMode = false;
+    g_changedDcPowerMode = false;
+    g_powerModeAttempted = false;
+}
+
+void UnloadPowerModeApi() {
+    RestorePowerMode();
+    if (g_powrProfModule) {
+        FreeLibrary(g_powrProfModule);
+        g_powrProfModule = nullptr;
+    }
+    g_getAcPowerMode = nullptr;
+    g_getDcPowerMode = nullptr;
+    g_setAcPowerMode = nullptr;
+    g_setDcPowerMode = nullptr;
+}
+
+void InvalidateOverlayWindows() {
+    for (HWND window : g_overlayWindows) {
+        if (IsWindow(window)) {
+            InvalidateRect(window, nullptr, FALSE);
+        }
+    }
+}
+
+void StopDigitRollTimer() {
+    if (g_digitRollTimerWindow && IsWindow(g_digitRollTimerWindow)) {
+        KillTimer(g_digitRollTimerWindow, kDigitRollTimerId);
+    }
+    g_digitRollTimerWindow = nullptr;
+    g_digitRollActive = false;
+}
+
+void HandleDigitRollTick() {
+    if (!g_digitRollActive || !g_overlayVisible || g_overlayClosing) {
+        StopDigitRollTimer();
+        return;
+    }
+
+    const LONG duration = InterlockedCompareExchange(
+        &g_digitRollMilliseconds, 0, 0);
+    const ULONGLONG elapsed = GetTickCount64() - g_digitRollStartTick;
+    if (elapsed >= static_cast<ULONGLONG>((std::max)(duration, 1L))) {
+        g_digitRollActive = false;
+        g_previousTimeText = g_currentTimeText;
+        StopDigitRollTimer();
+        InvalidateOverlayWindows();
+        Wh_Log(L"iOS StandBy: digit roll completed");
+        return;
+    }
+
+    InvalidateOverlayWindows();
+}
+
+void StartDigitRollTimer() {
+    if (!g_digitRollActive || g_digitRollTimerWindow ||
+        g_overlayWindows.empty() || g_overlayClosing) {
+        return;
+    }
+
+    g_digitRollTimerWindow = g_overlayWindows.front();
+    if (!SetTimer(g_digitRollTimerWindow, kDigitRollTimerId, 15, nullptr)) {
+        Wh_Log(L"iOS StandBy: digit roll timer failed (%lu); using static clock", GetLastError());
+        g_digitRollTimerWindow = nullptr;
+        g_digitRollActive = false;
+        g_previousTimeText = g_currentTimeText;
+        return;
+    }
+
+    Wh_Log(L"iOS StandBy: digit roll started (%ld ms)",
+           InterlockedCompareExchange(&g_digitRollMilliseconds, 0, 0));
+}
+
+void UpdateTimeTextForDisplay() {
+    const std::wstring newTimeText = GetTimeText();
+    if (newTimeText.empty()) {
+        return;
+    }
+
+    if (g_currentTimeText.empty()) {
+        g_currentTimeText = newTimeText;
+        g_previousTimeText = newTimeText;
+        return;
+    }
+
+    if (newTimeText == g_currentTimeText) {
+        return;
+    }
+
+    const std::wstring oldTimeText = g_currentTimeText;
+    g_previousTimeText = oldTimeText;
+    g_currentTimeText = newTimeText;
+    g_digitRollActive = false;
+    if (g_digitRollTimerWindow && IsWindow(g_digitRollTimerWindow)) {
+        KillTimer(g_digitRollTimerWindow, kDigitRollTimerId);
+    }
+    g_digitRollTimerWindow = nullptr;
+
+    bool hasChangingDigit = oldTimeText.size() == newTimeText.size();
+    bool digitActuallyChanged = false;
+    if (hasChangingDigit) {
+        for (size_t i = 0; i < newTimeText.size(); ++i) {
+            const wchar_t oldCharacter = oldTimeText[i];
+            const wchar_t newCharacter = newTimeText[i];
+            if ((oldCharacter >= L'0' && oldCharacter <= L'9') &&
+                (newCharacter >= L'0' && newCharacter <= L'9') &&
+                oldCharacter != newCharacter) {
+                digitActuallyChanged = true;
+                break;
+            }
+        }
+    }
+
+    if (InterlockedCompareExchange(&g_enableDigitRoll, 0, 0) &&
+        g_overlayVisible && !g_overlayClosing &&
+        g_currentView == kViewDigital && hasChangingDigit && digitActuallyChanged) {
+        g_digitRollActive = true;
+        g_digitRollStartTick = GetTickCount64();
+        StartDigitRollTimer();
+    } else {
+        g_previousTimeText = newTimeText;
+    }
+
+    InvalidateOverlayWindows();
+}
+
+// Apply one animation frame. A tiny scale change combined with a global
+// alpha fade gives the overlay a soft iOS-like entrance/exit without keeping
+// any animation or redraw loop alive after the transition has completed.
+void ApplyOverlayProgress(float progress) {
+    progress = ClampFloat(progress, 0.0f, 1.0f);
+    constexpr float kStartScale = 0.96f;
+    const float scale = kStartScale + (1.0f - kStartScale) * progress;
+    const BYTE alpha = static_cast<BYTE>(std::lround(255.0f * progress));
+
+    const size_t count = (std::min)(
+        g_overlayWindows.size(), g_overlayTargetRectangles.size());
+    for (size_t i = 0; i < count; ++i) {
+        HWND window = g_overlayWindows[i];
+        if (!IsWindow(window)) {
+            continue;
+        }
+
+        const RECT& target = g_overlayTargetRectangles[i];
+        const int targetWidth = target.right - target.left;
+        const int targetHeight = target.bottom - target.top;
+        const int width = (std::max)(1, static_cast<int>(std::lround(targetWidth * scale)));
+        const int height = (std::max)(1, static_cast<int>(std::lround(targetHeight * scale)));
+        const int left = target.left + (targetWidth - width) / 2;
+        const int top = target.top + (targetHeight - height) / 2;
+
+        SetWindowPos(
+            window,
+            HWND_TOPMOST,
+            left,
+            top,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        SetLayeredWindowAttributes(window, 0, alpha, LWA_ALPHA);
+        InvalidateRect(window, nullptr, FALSE);
+    }
+
+    g_transitionProgress = progress;
+}
+
+void StopAnimationTimer() {
+    if (g_animationTimerWindow && IsWindow(g_animationTimerWindow)) {
+        KillTimer(g_animationTimerWindow, kAnimationTimerId);
+    }
+    g_animationTimerWindow = nullptr;
+}
+
+void HideOverlayImmediately() {
+    StopAnimationTimer();
+    StopDigitRollTimer();
+    g_transitionActive = false;
+    RestoreCursorAfterOverlay();
+    RestorePowerMode();
+
+    for (HWND window : g_overlayWindows) {
+        if (IsWindow(window)) {
+            DestroyWindow(window);
+        }
+    }
+    g_overlayWindows.clear();
+    g_overlayTargetRectangles.clear();
+    g_overlayVisible = false;
+    g_overlayClosing = false;
+    UpdateHotkeyRegistration();
+    g_transitionProgress = 1.0f;
+    g_transitionStartProgress = 1.0f;
+    g_transitionTargetProgress = 1.0f;
+    g_lastPaintedMinute = static_cast<ULONGLONG>(-1);
+}
+
+void StartOverlayTransition(float targetProgress) {
+    if (!g_overlayVisible) {
+        return;
+    }
+
+    targetProgress = ClampFloat(targetProgress, 0.0f, 1.0f);
+    if (g_transitionActive &&
+        std::abs(g_transitionTargetProgress - targetProgress) < 0.001f) {
+        return;
+    }
+
+    g_transitionStartProgress = g_transitionProgress;
+    g_transitionTargetProgress = targetProgress;
+    g_transitionStartTick = GetTickCount64();
+    g_transitionActive = true;
+
+    if (!g_animationTimerWindow) {
+        // Attach the short-lived animation timer to the first overlay window.
+        // WM_TIMER is then delivered directly to OverlayWndProc, avoiding a
+        // thread-queue timer being confused with the idle-check timer.
+        if (g_overlayWindows.empty()) {
+            g_transitionActive = false;
+            ApplyOverlayProgress(targetProgress);
+            if (targetProgress <= 0.0f) {
+                HideOverlayImmediately();
+            }
+            return;
+        }
+
+        g_animationTimerWindow = g_overlayWindows.front();
+        if (!SetTimer(g_animationTimerWindow, kAnimationTimerId, 15, nullptr)) {
+            Wh_Log(L"iOS StandBy: animation window timer failed (%lu); using instant transition", GetLastError());
+            g_animationTimerWindow = nullptr;
+            g_transitionActive = false;
+            ApplyOverlayProgress(targetProgress);
+            if (targetProgress <= 0.0f) {
+                HideOverlayImmediately();
+            }
+        } else {
+            Wh_Log(L"iOS StandBy: animation started toward %.2f", targetProgress);
+        }
+    }
+}
+
+void BeginOverlayClose() {
+    if (!g_overlayVisible || g_overlayClosing) {
+        return;
+    }
+    g_overlayClosing = true;
+    UpdateHotkeyRegistration();
+    StopDigitRollTimer();
+
+    // Restore pointer and the previous Windows power mode as soon as user
+    // input wakes StandBy. The visual fade continues independently.
+    RestoreCursorAfterOverlay();
+    RestorePowerMode();
+    StartOverlayTransition(0.0f);
+}
+
+void HandleAnimationTick() {
+    if (!g_transitionActive || !g_overlayVisible) {
+        StopAnimationTimer();
+        return;
+    }
+
+    const LONG duration = InterlockedCompareExchange(
+        &g_animationMilliseconds, 0, 0);
+    const ULONGLONG elapsed = GetTickCount64() - g_transitionStartTick;
+    const float t = ClampFloat(
+        static_cast<float>(elapsed) / static_cast<float>((std::max)(duration, 1L)),
+        0.0f,
+        1.0f);
+
+    // Smootherstep (quintic) has a gentle start and finish, avoiding a harsh
+    // linear fade while keeping the transition short and responsive.
+    const float eased = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+    const float progress = g_transitionStartProgress +
+        (g_transitionTargetProgress - g_transitionStartProgress) * eased;
+    ApplyOverlayProgress(progress);
+
+    if (t >= 1.0f) {
+        const float target = g_transitionTargetProgress;
+        g_transitionActive = false;
+        StopAnimationTimer();
+        ApplyOverlayProgress(target);
+        Wh_Log(L"iOS StandBy: animation completed at %.2f", target);
+        if (target <= 0.0f) {
+            HideOverlayImmediately();
+        }
+    }
+}
+
+bool ShowOverlay() {
+    if (g_overlayVisible) {
+        return true;
+    }
+
+    std::vector<RECT> monitorRectangles;
+    EnumDisplayMonitors(
+        nullptr,
+        nullptr,
+        MonitorEnumProc,
+        reinterpret_cast<LPARAM>(&monitorRectangles));
+
+    if (monitorRectangles.empty()) {
+        RECT fallback{
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN)};
+        monitorRectangles.push_back(fallback);
+    }
+
+    for (const RECT& rectangle : monitorRectangles) {
+        const int width = rectangle.right - rectangle.left;
+        const int height = rectangle.bottom - rectangle.top;
+        if (width <= 0 || height <= 0) {
+            continue;
+        }
+
+        HWND window = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                WS_EX_LAYERED,
+            kWindowClassName,
+            L"iOS StandBy",
+            WS_POPUP,
+            rectangle.left,
+            rectangle.top,
+            width,
+            height,
+            nullptr,
+            nullptr,
+            g_module,
+            nullptr);
+
+        if (!window) {
+            Wh_Log(L"iOS StandBy: failed to create an overlay window (%lu)", GetLastError());
+            continue;
+        }
+
+        // Start fully transparent. The transition timer will reveal it and
+        // expand it by a barely perceptible amount over the configured period.
+        SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA);
+        g_overlayWindows.push_back(window);
+        g_overlayTargetRectangles.push_back(rectangle);
+    }
+
+    g_overlayVisible = !g_overlayWindows.empty();
+    g_overlayClosing = false;
+    UpdateHotkeyRegistration();
+    if (g_overlayVisible) {
+        Wh_Log(L"iOS StandBy: overlay shown on %u monitor(s)", static_cast<unsigned>(g_overlayWindows.size()));
+        g_transitionProgress = 0.0f;
+        ApplyOverlayProgress(0.0f);
+        for (HWND window : g_overlayWindows) {
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+        HideCursorForOverlay();
+        EnterPowerEfficiencyMode();
+        g_lastPaintedMinute = static_cast<ULONGLONG>(-1);
+        g_currentTimeText = GetTimeText();
+        g_previousTimeText = g_currentTimeText;
+        g_digitRollActive = false;
+        InvalidateOverlayWindows();
+        StartOverlayTransition(1.0f);
+    }
+
+    return g_overlayVisible;
+}
+
+int GetInitialView(LONG configuredView) {
+    return configuredView == kViewCycle ? kViewDigital : static_cast<int>(configuredView);
+}
+
+void UpdateHotkeyRegistration() {
+    const bool shouldRegister =
+        g_overlayVisible && !g_overlayClosing &&
+        InterlockedCompareExchange(&g_hotkeyEnabled, 0, 0) != 0;
+
+    if (shouldRegister && !g_hotkeyRegistered) {
+        if (RegisterHotKey(
+                nullptr,
+                kStandbyHotkeyId,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                VK_F8)) {
+            g_hotkeyRegistered = true;
+            Wh_Log(L"iOS StandBy: Ctrl+Alt+F8 hotkey registered");
+        } else {
+            Wh_Log(L"iOS StandBy: could not register Ctrl+Alt+F8 (%lu)", GetLastError());
+        }
+    } else if (!shouldRegister && g_hotkeyRegistered) {
+        UnregisterHotKey(nullptr, kStandbyHotkeyId);
+        g_hotkeyRegistered = false;
+        Wh_Log(L"iOS StandBy: global hotkey unregistered");
+    }
+}
+
+void AdvanceStandbyView(ULONGLONG now) {
+    if (!g_overlayVisible || g_overlayClosing) {
+        return;
+    }
+
+    g_currentView = (g_currentView + 1) % 4;
+    g_lastRotationTick = now;
+    if (g_currentView != kViewDigital && g_digitRollActive) {
+        StopDigitRollTimer();
+        g_previousTimeText = g_currentTimeText;
+    }
+    InvalidateOverlayWindows();
+    Wh_Log(L"iOS StandBy: switched to face %d", g_currentView);
+}
+
+void UpdateVisibleSettings(ULONGLONG now) {
+    UpdateHotkeyRegistration();
+    const LONG configuredView = InterlockedCompareExchange(&g_configuredView, 0, 0);
+    if (configuredView != g_lastConfiguredView) {
+        g_lastConfiguredView = configuredView;
+        g_currentView = GetInitialView(configuredView);
+        g_lastRotationTick = now;
+        InvalidateOverlayWindows();
+    }
+
+    const bool shouldHideCursor =
+        InterlockedCompareExchange(&g_hideMouseCursor, 0, 0) != 0;
+    if (shouldHideCursor) {
+        EnsureCursorHidden();
+    } else if (g_cursorHiddenByUs) {
+        RestoreCursorAfterOverlay();
+    }
+
+    if ((g_currentView != kViewDigital ||
+         !InterlockedCompareExchange(&g_enableDigitRoll, 0, 0)) &&
+        g_digitRollActive) {
+        StopDigitRollTimer();
+        g_previousTimeText = g_currentTimeText;
+        InvalidateOverlayWindows();
+    }
+
+    if (InterlockedCompareExchange(&g_powerEfficiencyDuringStandby, 0, 0)) {
+        if (g_overlayVisible && !g_overlayClosing) {
+            EnterPowerEfficiencyMode();
+        }
+    } else {
+        RestorePowerMode();
+    }
+}
+
+bool IsCurrentProcessShell() {
+    HWND shellWindow = GetShellWindow();
+    if (!shellWindow) {
+        return false;
+    }
+
+    DWORD shellProcessId = 0;
+    GetWindowThreadProcessId(shellWindow, &shellProcessId);
+    return shellProcessId == GetCurrentProcessId();
+}
+
+void HandleTimerTick() {
+    // explorer.exe can also host separate folder windows. Only the process
+    // owning the Windows shell desktop is allowed to display the overlay.
+    if (!IsCurrentProcessShell()) {
+        static bool loggedNonShellProcess = false;
+        if (!loggedNonShellProcess) {
+            HWND shellWindow = GetShellWindow();
+            DWORD shellProcessId = 0;
+            if (shellWindow) {
+                GetWindowThreadProcessId(shellWindow, &shellProcessId);
+            }
+            Wh_Log(L"iOS StandBy: this Explorer process is not the shell process (current PID=%lu, shell PID=%lu, shell HWND=%p)",
+                   GetCurrentProcessId(), shellProcessId, shellWindow);
+            loggedNonShellProcess = true;
+        }
+        if (g_overlayVisible) {
+            HideOverlayImmediately();
+        }
+        return;
+    }
+
+    LASTINPUTINFO lastInput{};
+    lastInput.cbSize = sizeof(lastInput);
+    if (!GetLastInputInfo(&lastInput)) {
+        return;
+    }
+
+    const DWORD now32 = GetTickCount();
+    const ULONGLONG now = GetTickCount64();
+    const DWORD idleMilliseconds = now32 - lastInput.dwTime;
+
+    if (!g_overlayVisible) {
+        const LONG idleSeconds = InterlockedCompareExchange(&g_idleSeconds, 0, 0);
+        const DWORD threshold = static_cast<DWORD>(idleSeconds) * 1000;
+        if (idleMilliseconds >= threshold) {
+            Wh_Log(L"iOS StandBy: idle threshold reached (%lu seconds)", static_cast<unsigned long>(idleSeconds));
+            g_inputTimeWhenShown = lastInput.dwTime;
+            const LONG configuredView = InterlockedCompareExchange(&g_configuredView, 0, 0);
+            g_lastConfiguredView = configuredView;
+            g_currentView = GetInitialView(configuredView);
+            g_lastRotationTick = now;
+            ShowOverlay();
+        }
+        return;
+    }
+
+    // Any new system input dismisses the standby screen. Since the window is
+    // non-activating, the user's keyboard focus is never stolen.
+    if (lastInput.dwTime != g_inputTimeWhenShown) {
+        BeginOverlayClose();
+        return;
+    }
+
+    UpdateVisibleSettings(now);
+    UpdateTimeTextForDisplay();
+
+    const LONG configuredView = InterlockedCompareExchange(&g_configuredView, 0, 0);
+    if (configuredView == kViewCycle) {
+        const LONG rotateSeconds = InterlockedCompareExchange(&g_rotateSeconds, 0, 0);
+        if (now - g_lastRotationTick >= static_cast<ULONGLONG>(rotateSeconds) * 1000ULL) {
+            AdvanceStandbyView(now);
+            g_lastRotationTick = now;
+        }
+    }
+
+    SYSTEMTIME localTime{};
+    GetLocalTime(&localTime);
+    const ULONGLONG minuteKey = GetMinuteKey(localTime);
+    if (minuteKey != g_lastPaintedMinute) {
+        g_lastPaintedMinute = minuteKey;
+        InvalidateOverlayWindows();
+    }
+}
+
+void RebuildOverlayForDisplayChange() {
+    if (!g_overlayVisible) {
+        return;
+    }
+
+    HideOverlayImmediately();
+    ShowOverlay();
+}
+
+DWORD WINAPI UiThreadProc(void*) {
+    g_uiThreadId = GetCurrentThreadId();
+
+    MSG message{};
+    // Force creation of the thread message queue before the ready event is set.
+    PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+    GdiplusStartupInput startupInput;
+    if (GdiplusStartup(&g_gdiplusToken, &startupInput, nullptr) != Ok) {
+        InterlockedExchange(&g_uiInitResult, 0);
+        SetEvent(g_readyEvent);
+        return 0;
+    }
+
+    SelectTypeface();
+
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.style = CS_HREDRAW | CS_VREDRAW;
+    windowClass.lpfnWndProc = OverlayWndProc;
+    windowClass.hInstance = g_module;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.lpszClassName = kWindowClassName;
+
+    ATOM classAtom = RegisterClassExW(&windowClass);
+    if (!classAtom) {
+        Wh_Log(L"iOS StandBy: RegisterClassExW failed (%lu)", GetLastError());
+        g_fontFamily.reset();
+        GdiplusShutdown(g_gdiplusToken);
+        g_gdiplusToken = 0;
+        InterlockedExchange(&g_uiInitResult, 0);
+        SetEvent(g_readyEvent);
+        return 0;
+    }
+
+    // With a NULL HWND, SetTimer ignores the requested ID and generates one.
+    // Keep the returned ID; WM_TIMER::wParam contains that generated value.
+    g_timerId = SetTimer(nullptr, 0, kTimerIntervalMs, nullptr);
+    if (!g_timerId) {
+        Wh_Log(L"iOS StandBy: SetTimer failed (%lu)", GetLastError());
+        UnregisterClassW(kWindowClassName, g_module);
+        g_fontFamily.reset();
+        GdiplusShutdown(g_gdiplusToken);
+        g_gdiplusToken = 0;
+        InterlockedExchange(&g_uiInitResult, 0);
+        SetEvent(g_readyEvent);
+        return 0;
+    }
+
+    UpdateHotkeyRegistration();
+    Wh_Log(L"iOS StandBy: UI thread ready; timer ID=%llu", static_cast<unsigned long long>(g_timerId));
+    InterlockedExchange(&g_uiInitResult, 1);
+    SetEvent(g_readyEvent);
+
+    BOOL result = FALSE;
+    while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (message.message == WM_TIMER && !message.hwnd &&
+            message.wParam == g_timerId) {
+            HandleTimerTick();
+        } else if (message.message == kMessageSettingsChanged) {
+            // Apply global hotkey changes immediately; display settings are
+            // picked up by the normal timer tick while the overlay is visible.
+            UpdateHotkeyRegistration();
+            if (g_overlayVisible) {
+                UpdateVisibleSettings(GetTickCount64());
+            }
+        } else if (message.message == WM_HOTKEY &&
+                   message.wParam == kStandbyHotkeyId) {
+            // Treat this registered combo as a face-switch command rather than
+            // ordinary wake input, otherwise the next idle tick would dismiss
+            // StandBy before the new face is painted.
+            LASTINPUTINFO lastInput{};
+            lastInput.cbSize = sizeof(lastInput);
+            if (GetLastInputInfo(&lastInput)) {
+                g_inputTimeWhenShown = lastInput.dwTime;
+            }
+            AdvanceStandbyView(GetTickCount64());
+        } else if (message.message == kMessageDisplayChanged) {
+            RebuildOverlayForDisplayChange();
+        } else {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+
+    HideOverlayImmediately();
+    if (g_hotkeyRegistered) {
+        UnregisterHotKey(nullptr, kStandbyHotkeyId);
+        g_hotkeyRegistered = false;
+    }
+    UnloadPowerModeApi();
+    if (g_timerId) {
+        KillTimer(nullptr, g_timerId);
+        g_timerId = 0;
+    }
+    UnregisterClassW(kWindowClassName, g_module);
+    g_fontFamily.reset();
+    if (g_gdiplusToken) {
+        GdiplusShutdown(g_gdiplusToken);
+        g_gdiplusToken = 0;
+    }
+
+    return 0;
+}
+
+} // namespace
+
+BOOL Wh_ModInit() {
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&OverlayWndProc),
+            &g_module)) {
+        return FALSE;
+    }
+
+    LoadSettings();
+    g_readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_readyEvent) {
+        return FALSE;
+    }
+
+    g_uiThread = CreateThread(nullptr, 0, UiThreadProc, nullptr, 0, nullptr);
+    if (!g_uiThread) {
+        CloseHandle(g_readyEvent);
+        g_readyEvent = nullptr;
+        return FALSE;
+    }
+
+    DWORD waitResult = WaitForSingleObject(g_readyEvent, 5000);
+    CloseHandle(g_readyEvent);
+    g_readyEvent = nullptr;
+
+    if (waitResult != WAIT_OBJECT_0 ||
+        InterlockedCompareExchange(&g_uiInitResult, 0, 0) != 1) {
+        if (g_uiThreadId) {
+            PostThreadMessageW(g_uiThreadId, WM_QUIT, 0, 0);
+        }
+        WaitForSingleObject(g_uiThread, INFINITE);
+        CloseHandle(g_uiThread);
+        g_uiThread = nullptr;
+        return FALSE;
+    }
+
+    Wh_Log(L"iOS StandBy initialized in Explorer PID=%lu", GetCurrentProcessId());
+    return TRUE;
+}
+
+void Wh_ModSettingsChanged() {
+    LoadSettings();
+    if (g_uiThreadId) {
+        PostThreadMessageW(g_uiThreadId, kMessageSettingsChanged, 0, 0);
+    }
+}
+
+void Wh_ModUninit() {
+    if (g_uiThread && g_uiThreadId) {
+        PostThreadMessageW(g_uiThreadId, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_uiThread, INFINITE);
+        CloseHandle(g_uiThread);
+        g_uiThread = nullptr;
+    }
+
+    Wh_Log(L"iOS StandBy unloaded");
+}
