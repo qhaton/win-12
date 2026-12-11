@@ -2,7 +2,7 @@
 // @id              dynamic-pill-overlay
 // @name            DynamicPill
 // @description     Минималистичный музыкальный островок в стиле Apple для Windows: управление воспроизведением, обложка альбома, аудиоэквалайзер и системные уведомления.
-// @version         2.4.0
+// @version         2.5.0
 // @author          qhaton
 // @include         explorer.exe
 // @compilerOptions -lgdiplus -lgdi32 -luser32 -lshell32 -lole32 -loleaut32 -lruntimeobject
@@ -90,6 +90,8 @@ using std::min;
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <deque>
 #include <initializer_list>
@@ -121,10 +123,11 @@ constexpr int kHotkeyTestFallback = 0xD172;
 
 constexpr ULONGLONG kIdleAfterMs = 10000;  // пауза/нет сессии → idle
 constexpr ULONGLONG kNotificationMs = 2800;
-constexpr ULONGLONG kNotificationFadeMs = 260;
-constexpr ULONGLONG kNotificationIntroMs = 620;
-constexpr ULONGLONG kPlayIconMs = 280;
-constexpr ULONGLONG kSkipIconMs = 190;
+constexpr ULONGLONG kNotificationFadeMs = 340;
+constexpr ULONGLONG kNotificationIntroMs = 700;
+constexpr ULONGLONG kPlayIconMs = 320;
+constexpr ULONGLONG kSkipIconMs = 210;
+constexpr float kGlowSpeed = 14.0f;  // сглаживание подсветки кнопок, 1/с
 constexpr int kArtRetries = 8;  // обложка часто приходит позже названия
 
 // GUID_POWER_SAVING_STATUS и GUID_ACDC_POWER_SOURCE
@@ -183,6 +186,12 @@ std::array<std::atomic<float>, kBars> g_levels{};
 
 float Clamp01(float v) { return std::fmax(0.0f, std::fmin(1.0f, v)); }
 
+// Плавная S-кривая: мягкий вход и выход вместо линейного кроссфейда.
+float Smooth01(float v) {
+    const float x = Clamp01(v);
+    return x * x * (3.0f - 2.0f * x);
+}
+
 bool Signaled(HANDLE event, DWORD waitMs = 0) {
     return WaitForSingleObject(event, waitMs) == WAIT_OBJECT_0;
 }
@@ -200,7 +209,7 @@ void LoadSettings() {
     g_cfg.compactH = get(L"pillHeight", 14, 60, 32);
     g_cfg.expandedW = get(L"expandedWidth", 300, 600, 366);
     g_cfg.expandedH = get(L"expandedHeight", 170, 320, 180);
-    g_cfg.top = static_cast<float>(std::max(0, Wh_GetIntSetting(L"topOffset")));
+    g_cfg.top = static_cast<float>(std::clamp(Wh_GetIntSetting(L"topOffset"), 0, 200));
     g_cfg.border = Wh_GetIntSetting(L"showBorder") != 0;
     g_cfg.hideFullscreen = Wh_GetIntSetting(L"hideInFullscreen") != 0;
 }
@@ -234,6 +243,29 @@ std::wstring DeviceId(IMMDevice* device) {
     return result;
 }
 
+// Форматы сэмплов микшера: 32-float и PCM 16/24/32.
+enum class SampleFormat { Float32, Pcm16, Pcm24, Pcm32 };
+
+// Читает один сэмпл с нормализацией в диапазон [-1, 1].
+float ReadSample(const BYTE* data, size_t index, SampleFormat format) {
+    switch (format) {
+        case SampleFormat::Float32:
+            return reinterpret_cast<const float*>(data)[index];
+        case SampleFormat::Pcm16:
+            return reinterpret_cast<const int16_t*>(data)[index] / 32768.0f;
+        case SampleFormat::Pcm24: {
+            const BYTE* p = data + index * 3;
+            int32_t value = p[0] | (p[1] << 8) | (p[2] << 16);
+            if (value & 0x800000) value -= 0x1000000;  // знаковое 24-bit
+            return static_cast<float>(value) / 8388608.0f;
+        }
+        case SampleFormat::Pcm32:
+            return static_cast<float>(reinterpret_cast<const int32_t*>(data)[index]) /
+                   2147483648.0f;
+    }
+    return 0.0f;
+}
+
 winrt::com_ptr<IMMDevice> DefaultDevice(IMMDeviceEnumerator* enumerator) {
     winrt::com_ptr<IMMDevice> device;
     enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put());
@@ -259,13 +291,26 @@ void CaptureDefaultDevice(IMMDeviceEnumerator* enumerator) {
          (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
           reinterpret_cast<WAVEFORMATEXTENSIBLE*>(format)->SubFormat.Data1 ==
               WAVE_FORMAT_IEEE_FLOAT));
-    const bool isPcm16 = format->wBitsPerSample == 16;
+    SampleFormat sampleFormat = SampleFormat::Float32;
+    bool supported = true;
+    if (isFloat) {
+        sampleFormat = SampleFormat::Float32;
+    } else if (format->wBitsPerSample == 16) {
+        sampleFormat = SampleFormat::Pcm16;
+    } else if (format->wBitsPerSample == 24) {
+        sampleFormat = SampleFormat::Pcm24;
+    } else if (format->wBitsPerSample == 32) {
+        sampleFormat = SampleFormat::Pcm32;
+    } else {
+        supported = false;
+        Wh_Log(L"Dynamic Pill: unsupported mix format %u-bit", format->wBitsPerSample);
+    }
     const int channels = std::max<int>(1, format->nChannels);
     const float sampleRate = static_cast<float>(format->nSamplesPerSec);
 
     winrt::com_ptr<IAudioCaptureClient> capture;
     const bool ready =
-        (isFloat || isPcm16) &&
+        supported &&
         SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
                                      1000000, 0, format, nullptr)) &&
         SUCCEEDED(client->GetService(__uuidof(IAudioCaptureClient), capture.put_void())) &&
@@ -295,14 +340,12 @@ void CaptureDefaultDevice(IMMDeviceEnumerator* enumerator) {
             if (FAILED(hr = capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
 
             const bool silent = flags & AUDCLNT_BUFFERFLAGS_SILENT;
-            const auto* floats = reinterpret_cast<const float*>(data);
-            const auto* shorts = reinterpret_cast<const short*>(data);
             for (UINT32 f = 0; f < frames; ++f) {
                 float sample = 0;
                 if (!silent) {
                     const size_t first = static_cast<size_t>(f) * channels;
                     for (int c = 0; c < channels; ++c) {
-                        sample += isFloat ? floats[first + c] : shorts[first + c] / 32768.0f;
+                        sample += ReadSample(data, first + c, sampleFormat);
                     }
                     sample /= channels;
                 }
@@ -323,7 +366,9 @@ void CaptureDefaultDevice(IMMDeviceEnumerator* enumerator) {
             for (int b = 0; b < kBars; ++b) {
                 const float rms = total ? std::sqrt(energy[b] / total) : 0.0f;
                 peaks[b] = std::fmax(std::fmax(rms, peaks[b] * 0.99f), 0.01f);
-                g_levels[b] = rms < 0.0005f ? 0.0f : std::pow(Clamp01(rms / peaks[b]), 1.5f);
+                const float level = Clamp01(rms / peaks[b]);
+                // x^1.5 без std::pow: заметно дешевле в горячем цикле.
+                g_levels[b] = rms < 0.0005f ? 0.0f : level * std::sqrt(level);
             }
         }
 
@@ -380,8 +425,10 @@ void PublishMedia(Media next) {
         changed = next.active != g_media.active || next.playing != g_media.playing ||
                   next.canSeek != g_media.canSeek || next.trackId != g_media.trackId ||
                   next.artVersion != g_media.artVersion || next.duration != g_media.duration ||
-                  next.title != g_media.title || next.artist != g_media.artist ||
-                  (!next.playing && next.position != g_media.position);
+                  next.rate != g_media.rate || next.title != g_media.title ||
+                  next.artist != g_media.artist ||
+                  // Позиция на паузе: сравниваем с допуском, а не побитово.
+                  (!next.playing && std::fabs(next.position - g_media.position) > 0.001);
         g_media = std::move(next);
     }
     if (changed) Notify(kMsgRefresh);
@@ -482,6 +529,8 @@ unsigned __stdcall MediaThread(void*) {
         std::wstring sessionId;
         int artRetries = 0;
         ULONGLONG missingSince = 0;
+        bool idle = false;  // сессии нет: опрашиваем редко, а не каждые 500 мс
+        DWORD wait = 500;   // пауза между опросами (нужна и в условии цикла)
 
         do {
             try {
@@ -490,6 +539,7 @@ unsigned __stdcall MediaThread(void*) {
                 }
                 if (auto session = manager.GetCurrentSession()) {
                     missingSince = 0;
+                    idle = false;
                     const std::wstring id{session.SourceAppUserModelId()};
                     if (id != sessionId) {
                         sessionId = id;
@@ -497,11 +547,13 @@ unsigned __stdcall MediaThread(void*) {
                         artRetries = kArtRetries;
                         ClearCommands();  // команды старому плееру не нужны новому
                     }
-                    // Даём плееру применить команду перед опросом.
+                    // После команды выдерживаем 200 мс, чтобы плеер обновил
+                    // состояние; если мод останавливают — выходим сразу.
                     if (RunCommands(session) && Signaled(g_stopEvent, 200)) break;
                     PollSession(session, state, artRetries);
                 } else {
                     ClearCommands();
+                    idle = true;
                     if (state.active) {
                         const ULONGLONG now = GetTickCount64();
                         if (!missingSince) {
@@ -520,8 +572,9 @@ unsigned __stdcall MediaThread(void*) {
                 manager = nullptr;  // после сбоя медиаслужбы запрашиваем менеджер заново
             }
             // Пока островок скрыт, спим до его возвращения на экран.
-        } while (WaitForMultipleObjects(2, events, FALSE, g_suspended ? INFINITE : 500) !=
-                 WAIT_OBJECT_0);
+            // Без активной сессии опрос реже: 500 мс нужно только чтобы ловить трек.
+            wait = g_suspended ? INFINITE : (idle && !state.active) ? 2000 : 500;
+        } while (WaitForMultipleObjects(2, events, FALSE, wait) != WAIT_OBJECT_0);
     }
     winrt::uninit_apartment();
     return 0;
@@ -618,10 +671,15 @@ public:
             }
         } catch (...) {
         }
-        watcher_.Added(added_);
-        watcher_.Updated(updated_);
-        watcher_.Removed(removed_);
-        watcher_.EnumerationCompleted(completed_);
+        // Отписка тоже может бросить (например, при Aborted): исключение из
+        // деструктора уронило бы explorer.exe.
+        try {
+            watcher_.Added(added_);
+            watcher_.Updated(updated_);
+            watcher_.Removed(removed_);
+            watcher_.EnumerationCompleted(completed_);
+        } catch (...) {
+        }
     }
 
 private:
@@ -638,7 +696,12 @@ unsigned __stdcall BluetoothThread(void*) {
     } catch (...) {
         Wh_Log(L"Dynamic Pill: Bluetooth monitoring unavailable");
     }
-    while (g_bluetoothCallbacks > 0) Sleep(10);
+    // Ждём завершения колбэков, но не бесконечно: зависший обработчик
+    // не должен намертво блокировать выгрузку мода.
+    for (int i = 0; i < 500 && g_bluetoothCallbacks > 0; ++i) Sleep(10);
+    if (g_bluetoothCallbacks > 0) {
+        Wh_Log(L"Dynamic Pill: bluetooth callbacks still running on unload");
+    }
     g_bluetoothDevices.clear();
     winrt::uninit_apartment();
     return 0;
@@ -710,7 +773,8 @@ struct Fonts {
 
 // ─── Рисование ──────────────────────────────────────────────────────────────
 
-// Пружина в духе SwiftUI: response 0.42, damping 0.8.
+// Пружина в духе SwiftUI: response 0.48, damping 0.88.
+// Чуть мягче и без заметного перелёта — движение выглядит плавнее.
 struct Spring {
     float value = 0, target = 0, velocity = 0;
     float epsilon = 0.002f;
@@ -720,11 +784,13 @@ struct Spring {
     }
 
     void Step(float dt) {
-        constexpr float omega = 2 * kPi / 0.42f;
-        for (float left = dt; left > 0; left -= 1.0f / 240) {
-            const float h = std::fmin(left, 1.0f / 240);
-            velocity += (omega * omega * (target - value) - 1.6f * omega * velocity) * h;
-            value += velocity * h;
+        constexpr float omega = 2 * kPi / 0.48f;
+        constexpr float damping = 1.76f;  // 2 * zeta, zeta = 0.88
+        constexpr float h = 1.0f / 240.0f;
+        for (float left = dt; left > 0; left -= h) {
+            const float step = std::fmin(left, h);
+            velocity += (omega * omega * (target - value) - damping * omega * velocity) * step;
+            value += velocity * step;
         }
         if (Settled()) {
             value = target;
@@ -764,6 +830,23 @@ std::wstring FormatTime(double seconds, bool remaining) {
         swprintf_s(buf, L"%d:%02d", t / 60, t % 60);
     }
     return remaining ? std::wstring(L"−") + buf : buf;
+}
+
+// Время меняется раз в секунду, а DrawString дёргается на каждом кадре:
+// держим последнюю строку и не аллоцируем память в цикле отрисовки.
+struct TimeCache {
+    int key = -1;
+    std::wstring text;
+};
+
+std::wstring& FormatTimeCached(double seconds, bool remaining, TimeCache& cache) {
+    const int whole = static_cast<int>(std::fmax(0.0, seconds));
+    const int key = whole * 2 + (remaining ? 1 : 0);
+    if (cache.key != key) {
+        cache.key = key;
+        cache.text = FormatTime(whole, remaining);
+    }
+    return cache.text;
 }
 
 struct Layout {
@@ -957,6 +1040,8 @@ private:
     Spring width_{0, 0, 0, 0.05f}, height_{0, 0, 0, 0.05f}, expand_;
     bool expanded_ = false, hover_ = false, hidden_ = false, dirty_ = true, wasDown_ = false;
     Zone hoverZone_ = Zone::None;
+    // Плавная подсветка кнопок: prev, play, next. 0..1, сглаживается по времени.
+    float glow_[3] = {};
     float scale_ = 1;
 
     // Состояние медиа с точки зрения интерфейса
@@ -985,6 +1070,30 @@ private:
     unsigned artVersion_ = 0;
     int artSize_ = 0;
     Color accent_{255, 255, 255, 255};
+    TimeCache elapsed_, remaining_;
+
+    // Статичный слой раскрытого плеера: обложка, текст, кнопки, тень и обводка.
+    // Всё это меняется только вместе с треком, поэтому перерисовываем его
+    // лишь при смене состояния, а каждый кадр добавляем только анимацию.
+    struct CacheKey {
+        unsigned trackId = 0, artVersion = 0, fontVersion = 0;
+        int artSize = 0, left = 0, width = 0, height = 0;
+        float scale = 0;
+        bool active = false, playing = false, border = false, hours = false;
+
+        bool operator==(const CacheKey& other) const {
+            return trackId == other.trackId && artVersion == other.artVersion &&
+                   fontVersion == other.fontVersion && artSize == other.artSize &&
+                   left == other.left && width == other.width && height == other.height &&
+                   scale == other.scale && active == other.active && playing == other.playing &&
+                   border == other.border && hours == other.hours;
+        }
+    };
+    std::unique_ptr<Bitmap> cache_;
+    CacheKey cacheKey_{};
+    int cacheWidth_ = 0, cacheHeight_ = 0;
+    bool cacheValid_ = false;
+    unsigned fontVersion_ = 0;
 
     HDC dc_ = nullptr;
     HBITMAP bitmap_ = nullptr;
@@ -992,10 +1101,39 @@ private:
     void* bits_ = nullptr;
     SIZE size_{};
     LONG originX_ = 0;  // левый край окна внутри холста, px
+    LONG screenW_ = 0;           // кэш ширины экрана
+    ULONGLONG lastTopmost_ = 0;          // последнее «поднятие» над окнами
+    ULONGLONG lastFullscreenCheck_ = 0;  // последнее решение о фуллскрине
+    ULONGLONG lastPowerRefresh_ = 0;     // дебаунс событий питания
 
     bool Notifying() const { return notification_ != NotificationKind::None; }
 
+    bool GlowIdle() const {
+        return glow_[0] < 0.004f && glow_[1] < 0.004f && glow_[2] < 0.004f;
+    }
+
+    // Подсветка кнопок догоняет курсор, а не включается мгновенно.
+    // Экспоненциальное сглаживание не зависит от частоты кадров.
+    bool UpdateGlow(float dt) {
+        const float k = 1.0f - std::exp(-kGlowSpeed * dt);
+        bool moving = false;
+        for (int i = 0; i < 3; ++i) {
+            const Zone zone = i == 0 ? Zone::Prev : i == 1 ? Zone::Play : Zone::Next;
+            const float target = hoverZone_ == zone ? 1.0f : 0.0f;
+            if (glow_[i] == target) continue;
+            const float next = glow_[i] + (target - glow_[i]) * k;
+            // Остаток меньше 2% не виден — защёлкиваем ровно в цель,
+            // иначе подсветка навсегда осталась бы «чуть живой».
+            glow_[i] = std::fabs(target - next) < 0.02f ? target : next;
+            moving = true;
+        }
+        return moving;
+    }
+
+    void RefreshScreenMetrics() { screenW_ = GetSystemMetrics(SM_CXSCREEN); }
+
     void RunWindow() {
+        RefreshScreenMetrics();
         ResetSprings();
         g_hwnd = hwnd_;
 
@@ -1085,6 +1223,11 @@ private:
     }
 
     void RefreshPowerSource() {
+        // Приходит и как PBT_APMPOWERSTATUSCHANGE, и как powersetting: не чаще раза в 250 мс.
+        const ULONGLONG now = GetTickCount64();
+        if (lastPowerRefresh_ && now - lastPowerRefresh_ < 250) return;
+        lastPowerRefresh_ = now;
+
         SYSTEM_POWER_STATUS status{};
         if (!GetSystemPowerStatus(&status) || status.ACLineStatus > 1) return;
         const bool onAc = status.ACLineStatus == 1;
@@ -1163,6 +1306,51 @@ private:
         size_ = {};
     }
 
+    // ── Кэш статичного слоя ────────────────────────────────────────────────
+
+    CacheKey BuildCacheKey(const Media& media, LONG left, const SIZE& visible) const {
+        CacheKey key;
+        key.trackId = media.trackId;
+        key.artVersion = artVersion_;
+        key.fontVersion = fontVersion_;
+        key.artSize = artSize_;
+        key.left = left;
+        key.width = visible.cx;
+        key.height = visible.cy;
+        key.scale = scale_;
+        key.active = media.active;
+        key.playing = media.playing;
+        key.border = g_cfg.border;
+        key.hours = media.duration >= 3600;  // влияет только на раскладку шкалы
+        return key;
+    }
+
+    // Сохраняет видимую полосу холста в отдельный снимок.
+    void SaveCache(Bitmap& surface, LONG left, const SIZE& visible) {
+        if (visible.cx <= 0 || visible.cy <= 0) return;
+        if (!cache_ || cacheWidth_ != visible.cx || cacheHeight_ != visible.cy) {
+            cache_.reset();
+            cache_ = std::make_unique<Bitmap>(visible.cx, visible.cy, PixelFormat32bppPARGB);
+            if (!cache_ || cache_->GetLastStatus() != Ok) {
+                cache_.reset();
+                cacheValid_ = false;
+                return;
+            }
+            cacheWidth_ = visible.cx;
+            cacheHeight_ = visible.cy;
+        }
+        Graphics snapshot(cache_.get());
+        snapshot.SetCompositingMode(CompositingModeSourceCopy);
+        const Rect dest(0, 0, visible.cx, visible.cy);
+        // Status — enum, поэтому сравниваем с Ok, а не через FAILED().
+        if (snapshot.DrawImage(&surface, dest, left, 0, visible.cx, visible.cy, UnitPixel) !=
+            Ok) {
+            cacheValid_ = false;
+            return;
+        }
+        cacheValid_ = true;
+    }
+
     // Декодирует обложку сразу в нужный размер, а не уменьшает 256 px в каждом кадре.
     void UpdateArtwork(const Media& media) {
         const int target = std::clamp(static_cast<int>(std::ceil(60 * scale_)), 64, 256);
@@ -1207,22 +1395,33 @@ private:
     }
 
     // Цвет эквалайзера берётся из обложки.
+    // Пиксели читаются одним LockBits: GetPixel на каждый вызов слишком медленный.
     void PickAccent() {
+        if (!artwork_) return;
+        const Rect region(0, 0, artSize_, artSize_);
+        BitmapData data{};
+        // В SDK Windhawk LockBits принимает указатель, а не ссылку.
+        if (artwork_->LockBits(&region, ImageLockModeRead, PixelFormat32bppPARGB, &data) != Ok) {
+            return;
+        }
         double r = 0, g = 0, b = 0, total = 0;
         const int step = std::max(1, artSize_ / 16);
         for (int y = step / 2; y < artSize_; y += step) {
+            const BYTE* row = static_cast<const BYTE*>(data.Scan0) +
+                              static_cast<size_t>(y) * data.Stride;
             for (int x = step / 2; x < artSize_; x += step) {
-                Color c;
-                artwork_->GetPixel(x, y, &c);
-                const int hi = std::max({c.GetR(), c.GetG(), c.GetB()});
-                const int lo = std::min({c.GetR(), c.GetG(), c.GetB()});
+                const BYTE* px = row + static_cast<size_t>(x) * 4;
+                const int blue = px[0], green = px[1], red = px[2];
+                const int hi = std::max({red, green, blue});
+                const int lo = std::min({red, green, blue});
                 const double weight = (hi - lo) * static_cast<double>(hi);
-                r += c.GetR() * weight;
-                g += c.GetG() * weight;
-                b += c.GetB() * weight;
+                r += red * weight;
+                g += green * weight;
+                b += blue * weight;
                 total += weight;
             }
         }
+        artwork_->UnlockBits(&data);
         if (total <= 0) return;
         r /= total;
         g /= total;
@@ -1263,11 +1462,15 @@ private:
         const float barW = r.Width * 0.12f;
         const float gap = (r.Width - kBars * barW) / (kBars - 1);
         const Color color = Rgba(alpha, accent_.GetR(), accent_.GetG(), accent_.GetB());
+        // Один путь и одна кисть на все полосы вместо пяти пар на кадр.
+        GraphicsPath bars;
         for (int i = 0; i < kBars; ++i) {
             const float h = barW + (r.Height * 0.85f - barW) * levels_[i];
-            FillRound(g, RectF(r.X + i * (barW + gap), r.Y + (r.Height - h) / 2, barW, h),
-                      barW / 2, color);
+            const RectF bar(r.X + i * (barW + gap), r.Y + (r.Height - h) / 2, barW, h);
+            RoundRect(bars, bar, barW / 2);
         }
+        SolidBrush brush(color);
+        g.FillPath(&brush, &bars);
     }
 
     void DrawCompact(Graphics& g, const RectF& pill, float alpha) {
@@ -1284,13 +1487,11 @@ private:
     }
 
     void DrawControls(Graphics& g, const Layout& l, bool playing, float alpha, ULONGLONG now) {
-        const RectF* hovered = hoverZone_ == Zone::Prev   ? &l.prev
-                               : hoverZone_ == Zone::Play ? &l.play
-                               : hoverZone_ == Zone::Next ? &l.next
-                                                          : nullptr;
-        if (hovered) {
-            SolidBrush highlight(White(alpha * 0.12f));
-            g.FillEllipse(&highlight, *hovered);
+        const RectF* buttons[3] = {&l.prev, &l.play, &l.next};
+        for (int i = 0; i < 3; ++i) {
+            if (glow_[i] < 0.004f) continue;
+            SolidBrush highlight(White(alpha * 0.12f * glow_[i]));
+            g.FillEllipse(&highlight, *buttons[i]);
         }
 
         const Color color = White(alpha);
@@ -1322,11 +1523,11 @@ private:
 
     void DrawNotification(Graphics& g, ULONGLONG now) {
         // Появление чуть позже начала роста, чтобы края островка не резали содержимое.
-        const float fadeIn = Clamp01((static_cast<float>(now - notificationStart_) - 80) / 220);
+        const float fadeIn = Smooth01((static_cast<float>(now - notificationStart_) - 80) / 260);
         const float fadeOut =
             now < notificationUntil_
                 ? 1.0f
-                : Clamp01(1.0f - static_cast<float>(now - notificationUntil_) / kNotificationFadeMs);
+                : Smooth01(1.0f - static_cast<float>(now - notificationUntil_) / kNotificationFadeMs);
         const float alpha = fadeIn * fadeOut;
         if (alpha <= 0) return;
 
@@ -1341,8 +1542,8 @@ private:
             case NotificationKind::Charging:
                 DrawBatteryIcon(g, iconX, iconY, alpha,
                                 batteryPercent_ < 0 ? 1.0f : batteryPercent_ / 100.0f,
-                                Clamp01(static_cast<float>(now - notificationStart_) /
-                                        kNotificationIntroMs));
+                                Smooth01(static_cast<float>(now - notificationStart_) /
+                                         kNotificationIntroMs));
                 title = L"Зарядка";
                 subtitle = batteryPercent_ < 0
                                ? L"Подключено к питанию"
@@ -1383,49 +1584,55 @@ private:
         g.Restore(state);
     }
 
-    void DrawExpanded(Graphics& g, const Media& media, float alpha) {
+    // drawStatic — обложка, подписи, фон шкалы и кнопки; drawDynamic — то,
+    // что меняется каждый кадр: эквалайзер, заполнение шкалы и время.
+    void DrawExpanded(Graphics& g, const Media& media, float alpha, ULONGLONG now,
+                      bool drawStatic, bool drawDynamic) {
         const GraphicsState state = g.Save();
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
         const Layout l = CurrentLayout(media.duration);
-        DrawArtwork(g, l.art, alpha);
 
         StringFormat format(StringFormat::GenericTypographic());
         format.SetFormatFlags(StringFormatFlagsNoWrap);
         format.SetTrimming(StringTrimmingEllipsisCharacter);
         SolidBrush primary(White(alpha)), secondary(White(alpha * 0.55f));
 
-        PCWSTR title = !media.active         ? L"Не воспроизводится"
-                       : media.title.empty() ? L"Без названия"
-                                             : media.title.c_str();
-        PCWSTR artist = media.active ? media.artist.c_str() : L"Включите музыку или видео";
-        g.DrawString(title, -1, fonts_.title.get(), l.title, &format, &primary);
-        g.DrawString(artist, -1, fonts_.artist.get(), l.artist, &format, &secondary);
-        if (media.playing) DrawWave(g, l.wave, alpha);
+        if (drawStatic) DrawArtwork(g, l.art, alpha);
+
+        if (drawStatic) {
+            PCWSTR title = !media.active         ? L"Не воспроизводится"
+                            : media.title.empty() ? L"Без названия"
+                                                  : media.title.c_str();
+            PCWSTR artist = media.active ? media.artist.c_str() : L"Включите музыку или видео";
+            g.DrawString(title, -1, fonts_.title.get(), l.title, &format, &primary);
+            g.DrawString(artist, -1, fonts_.artist.get(), l.artist, &format, &secondary);
+        }
+        if (drawDynamic && media.playing) DrawWave(g, l.wave, alpha);
 
         const double position = media.PositionNow();
         const float progress =
             media.duration > 0 ? Clamp01(static_cast<float>(position / media.duration)) : 0;
         RectF track = l.track;
         if (hoverZone_ == Zone::Track && media.canSeek) track.Inflate(0, 1.5f);
-        FillRound(g, track, track.Height / 2, White(alpha * 0.2f));
-        if (progress > 0) {
+        if (drawStatic) FillRound(g, track, track.Height / 2, White(alpha * 0.2f));
+        if (drawDynamic && progress > 0) {
             FillRound(g, RectF(track.X, track.Y, track.Width * progress, track.Height),
                       track.Height / 2, White(alpha * 0.9f));
         }
 
-        if (media.duration > 0) {
+        if (drawDynamic && media.duration > 0) {
             const float y = l.track.Y - 5;
             format.SetLineAlignment(StringAlignmentCenter);
-            g.DrawString(FormatTime(position, false).c_str(), -1, fonts_.time.get(),
+            g.DrawString(FormatTimeCached(position, false, elapsed_).c_str(), -1, fonts_.time.get(),
                          RectF(l.track.X - l.timeW, y, l.timeW - 6, 16), &format, &secondary);
             format.SetAlignment(StringAlignmentFar);
-            g.DrawString(FormatTime(media.duration - position, true).c_str(), -1,
+            g.DrawString(FormatTimeCached(media.duration - position, true, remaining_).c_str(), -1,
                          fonts_.time.get(),
                          RectF(l.track.GetRight() + 4, y, l.timeW - 4, 16), &format, &secondary);
         }
 
-        DrawControls(g, l, media.playing, alpha, GetTickCount64());
+        if (drawStatic) DrawControls(g, l, media.playing, alpha, now);
         g.Restore(state);
     }
 
@@ -1446,59 +1653,103 @@ private:
         SIZE visible{right - left,
                      std::min<LONG>(size_.cy, std::ceil((pill.GetBottom() + kPad) * scale_))};
 
+        const float e = Clamp01(expand_.value);
+        const ULONGLONG now = GetTickCount64();
+        const float compactAlpha = Notifying() ? 0.0f : 1.0f - Smooth01(e * 4);
+        const float radius =
+            Notifying() ? pill.Height / 2
+                        : std::fmax(0.0f, std::fmin(pill.Height / 2, 42.0f) -
+                                              (mediaShown_ ? 2.0f * compactAlpha : 0.0f));
+
+        // Статику кэшируем только в полностью раскрытом и неподвижном виде:
+        // анимация раскрытия, hover и анимации значков меняют кадр целиком.
+        const bool cacheable = expanded_ && !Notifying() && expand_.Settled() && !hover_ &&
+                               hoverZone_ == Zone::None && !playTransitionStart_ &&
+                               !skipStart_ && GlowIdle();
+        const CacheKey key = BuildCacheKey(media, left, visible);
+        const bool useCache = cacheable && cacheValid_ && key == cacheKey_;
+
         Bitmap surface(size_.cx, size_.cy, size_.cx * 4, PixelFormat32bppPARGB,
                        static_cast<BYTE*>(bits_));
         Graphics g(&surface);
-        g.SetClip(Rect(left, 0, visible.cx, visible.cy));
-        g.Clear(Color(0, 0, 0, 0));
-        g.ResetClip();
+        // Очищаем только видимую полосу: Clear заливал бы весь холст.
+        if (auto* pixels = static_cast<BYTE*>(bits_); pixels && visible.cx > 0) {
+            const LONG cy = std::min<LONG>(visible.cy, size_.cy);
+            for (LONG y = 0; y < cy; ++y) {
+                std::memset(pixels + static_cast<size_t>(y) * size_.cx * 4 + left * 4, 0,
+                            static_cast<size_t>(visible.cx) * 4);
+            }
+        }
+
+        if (useCache) {
+            // Кэш — уже готовый кадр: копируем пиксель в пиксель, без масштаба.
+            g.SetInterpolationMode(InterpolationModeNearestNeighbor);
+            g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            g.DrawImage(cache_.get(), left, 0, cacheWidth_, cacheHeight_);
+        }
+
         g.ScaleTransform(scale_, scale_);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
         g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
         g.SetTextRenderingHint(TextRenderingHintAntiAlias);
 
-        const float e = Clamp01(expand_.value);
-        const float compactAlpha = Notifying() ? 0.0f : Clamp01(1 - e * 4);
-        const float radius =
-            Notifying() ? pill.Height / 2
-                        : std::fmax(0.0f, std::fmin(pill.Height / 2, 42.0f) -
-                                              (mediaShown_ ? 2.0f * compactAlpha : 0.0f));
+        if (useCache) {
+            // Поверх готовой статики — только то, что живёт каждый кадр.
+            GraphicsPath body;
+            RoundRect(body, pill, radius);
+            g.SetClip(&body);
+            DrawExpanded(g, media, 1.0f, now, /*drawStatic=*/false, /*drawDynamic=*/true);
+            g.ResetClip();
+        } else {
+            // Тень только у раскрытого плеера, чтобы не перехватывать клики в покое.
+            // Один путь и кисть на все слои: раньше на каждый кадр шло 12 объектов GDI+.
+            if (e > 0.01f) {
+                SolidBrush shadowBrush(Color(static_cast<BYTE>(4 * e), 0, 0, 0));
+                for (int i = 12; i > 0; --i) {
+                    RectF shadow = pill;
+                    shadow.Inflate(i * 1.5f, i * 1.5f);
+                    shadow.Y += 5;
+                    GraphicsPath path;
+                    RoundRect(path, shadow, radius + i * 1.5f);
+                    g.FillPath(&shadowBrush, &path);
+                }
+            }
 
-        // Тень только у раскрытого плеера, чтобы не перехватывать клики в покое.
-        for (int i = 12; i > 0 && e > 0.01f; --i) {
-            RectF shadow = pill;
-            shadow.Inflate(i * 1.5f, i * 1.5f);
-            shadow.Y += 5;
-            FillRound(g, shadow, radius + i * 1.5f, Color(static_cast<BYTE>(4 * e), 0, 0, 0));
+            FillRound(g, pill, radius, Color(255, 0, 0, 0));
+            GraphicsPath body;
+            RoundRect(body, pill, radius);
+            g.SetClip(&body);
+
+            if (mediaShown_ && compactAlpha > 0) DrawCompact(g, pill, compactAlpha);
+
+            if (Notifying()) {
+                DrawNotification(g, now);
+            } else if (const float alpha = Smooth01((e - 0.35f) / 0.65f); alpha > 0) {
+                DrawExpanded(g, media, alpha, now, /*drawStatic=*/true, /*drawDynamic=*/true);
+            }
+
+            g.ResetClip();
+            if (g_cfg.border) {
+                RectF edge = pill;
+                edge.Inflate(-0.5f, -0.5f);
+                GraphicsPath outline;
+                RoundRect(outline, edge, radius - 0.5f);
+                Pen hairline(White(0.18f + 0.10f * Smooth01(e)), 1.0f);
+                g.DrawPath(&hairline, &outline);
+            }
+
+            // Готовый кадр запоминаем, чтобы следующие кадры рисовать из кэша.
+            if (cacheable) {
+                g.Flush(FlushIntentionFlush);  // сначала дописываем кадр в DIB
+                SaveCache(surface, left, visible);
+                cacheKey_ = key;
+            }
         }
-
-        FillRound(g, pill, radius, Color(255, 0, 0, 0));
-        GraphicsPath body;
-        RoundRect(body, pill, radius);
-        g.SetClip(&body);
-
-        if (mediaShown_ && compactAlpha > 0) DrawCompact(g, pill, compactAlpha);
-
-        if (Notifying()) {
-            DrawNotification(g, GetTickCount64());
-        } else if (const float alpha = Clamp01((e - 0.35f) / 0.65f); alpha > 0) {
-            DrawExpanded(g, media, alpha);
-        }
-
-        g.ResetClip();
-        if (g_cfg.border) {
-            RectF edge = pill;
-            edge.Inflate(-0.5f, -0.5f);
-            GraphicsPath outline;
-            RoundRect(outline, edge, radius - 0.5f);
-            Pen hairline(White(0.08f + 0.06f * e), 1.0f);
-            g.DrawPath(&hairline, &outline);
-        }
-        g.Flush(FlushIntentionSync);
+        g.Flush(FlushIntentionFlush);
 
         POINT source{left, 0};
-        POINT destination{(GetSystemMetrics(SM_CXSCREEN) - size_.cx) / 2 + left,
+        POINT destination{(screenW_ - size_.cx) / 2 + left,
                           static_cast<LONG>(std::lround((g_cfg.top - kPad) * scale_))};
         BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
         UpdateLayeredWindow(hwnd_, nullptr, &destination, &visible, dc_, &source, 0, &blend,
@@ -1640,9 +1891,14 @@ private:
                 [[fallthrough]];
             case WM_FONTCHANGE:
                 fonts_.Load();
+                ++fontVersion_;  // шрифты в кэше устарели
+                cacheValid_ = false;
                 dirty_ = true;
                 return 0;
             case WM_DISPLAYCHANGE:
+                RefreshScreenMetrics();
+                dirty_ = true;
+                return 0;
             case WM_DPICHANGED:
             case kMsgRefresh:
                 dirty_ = true;
@@ -1667,6 +1923,10 @@ private:
 
     // Нажатие мимо раскрытого плеера сворачивает его.
     void CheckOutsideClick() {
+        if (!expanded_) {
+            wasDown_ = false;  // в свёрнутом виде опрашивать клавиатуру не нужно
+            return;
+        }
         const bool down = (GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000;
         POINT cursor;
         if (down && !wasDown_ && expanded_ && GetCursorPos(&cursor) &&
@@ -1691,8 +1951,12 @@ private:
             ReleaseSurface();
             artwork_.reset();
             artSize_ = 0;
+            cache_.reset();  // кэш тоже не нужен, пока островок скрыт
+            cacheValid_ = false;
         } else {
             SetEvent(g_commandEvent);  // будим поток медиа
+            lastTopmost_ = 0;          // вернуть окно поверх сразу
+            lastFullscreenCheck_ = 0;  // и проверить режим немедленно
             UpdateTargets();
             for (Spring* spring : {&width_, &height_, &expand_}) {
                 spring->value = spring->target;
@@ -1703,14 +1967,20 @@ private:
         }
     }
 
-    void UpdateVisibility() {
-        QUERY_USER_NOTIFICATION_STATE state{};
-        const bool fullscreen =
-            g_cfg.hideFullscreen && SUCCEEDED(SHQueryUserNotificationState(&state)) &&
-            (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN ||
-             state == QUNS_PRESENTATION_MODE);
-        if (fullscreen != hidden_) SetHidden(fullscreen);
-        if (!hidden_) {
+    void UpdateVisibility(ULONGLONG now) {
+        // Проверка фуллскрина дорога (shell-вызов), поэтому реже, чем отрисовка.
+        if (now - lastFullscreenCheck_ >= 2000) {
+            lastFullscreenCheck_ = now;
+            QUERY_USER_NOTIFICATION_STATE state{};
+            const bool fullscreen =
+                g_cfg.hideFullscreen && SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+                (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN ||
+                 state == QUNS_PRESENTATION_MODE);
+            if (fullscreen != hidden_) SetHidden(fullscreen);
+        }
+        // Поднимаем над другими topmost-окнами редко, а не каждый тик.
+        if (!hidden_ && now - lastTopmost_ >= 3000) {
+            lastTopmost_ = now;
             SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
@@ -1764,7 +2034,7 @@ private:
         bool moving = false;
         for (int i = 0; i < kBars; ++i) {
             const float target = playing_ ? g_levels[i].load() : 0.0f;
-            const float speed = target > levels_[i] ? 28.0f : 10.0f;
+            const float speed = target > levels_[i] ? 24.0f : 8.0f;
             const float step = (target - levels_[i]) * (1 - std::exp(-speed * dt));
             levels_[i] += step;
             if (std::fabs(step) > 0.001f) moving = true;
@@ -1791,7 +2061,7 @@ private:
             const ULONGLONG now = GetTickCount64();
             if (hidden_ || now - lastVisibility >= 500) {
                 lastVisibility = now;
-                UpdateVisibility();
+                UpdateVisibility(now);
             }
             UpdateNotification(now);
             if (hidden_) {
@@ -1823,12 +2093,13 @@ private:
             height_.Step(dt);
             expand_.Step(dt);
 
+            const bool glow = UpdateGlow(dt);
             const bool playIcon = Animating(playTransitionStart_, kPlayIconMs, now);
             const bool skipIcon = Animating(skipStart_, kSkipIconMs, now);
             const bool waving = UpdateLevels(dt);
             const bool card = Notifying() && (now - notificationStart_ < kNotificationIntroMs ||
                                               now >= notificationUntil_);
-            const bool fast = springs || playIcon || skipIcon || card;
+            const bool fast = springs || glow || playIcon || skipIcon || card;
             moving = fast || waving;
 
             if (dirty_ || moving || (playing_ && expanded_)) Render();
